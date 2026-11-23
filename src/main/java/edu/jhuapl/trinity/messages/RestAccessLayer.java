@@ -53,6 +53,8 @@ public enum RestAccessLayer {
     public static final int DEFAULT_TIMEOUT_SECONDS = 60;
     public static final int SUCCESS_STATUS_CODE = 200;
     public static final String CONTENT_TYPE = "Content-Type";
+    public static final String AUTHORIZATION = "Authorization";
+    public static final String PORTKEY_API_KEY_HEADER = "x-portkey-api-key";
     public static final String JSON = "application/json";
     public static String currentEmbeddingsModel = null;
     public static String currentChatModel = null;
@@ -111,6 +113,19 @@ public enum RestAccessLayer {
     }
 
     /**
+     * Persist the currently applied REST configuration into the selected services directory.
+     * API credentials are stored in plaintext; saving is only performed on explicit user action.
+     */
+    public static void saveDefaultRestConfig() throws IOException {
+        if (restAccessLayerconfig == null) {
+            throw new IOException("REST service configuration is not initialized");
+        }
+        File configFile = new File(SERVICES_DEFAULT_PATH, SERVICES_DEFAULT_CONFIG);
+        Files.writeString(configFile.toPath(),
+            objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(restAccessLayerconfig));
+    }
+
+    /**
      * Managed batch request: returns one validated-deserializable response or an
      * exception to the caller, with no UI events emitted by the REST layer.
      * Callers decide whether the request is still active before applying results.
@@ -162,6 +177,48 @@ public enum RestAccessLayer {
     public static void requestManagedImageEmbeddings(EmbeddingsImageBatchInput input, long timeoutMillis,
                                                       BiConsumer<EmbeddingsImageOutput, Exception> completion) {
         sendManagedEmbeddings(input, timeoutMillis, completion);
+    }
+
+    /**
+     * Managed chat request for long-running document extraction. Unlike the
+     * legacy UI callback request, this emits no FX events; the caller owns
+     * progress, cancellation, errors and output parsing. No second HTTP client
+     * or model-service configuration is introduced.
+     */
+    public static CompletableFuture<edu.jhuapl.trinity.data.messages.llm.ChatCompletionsOutput>
+            requestManagedChatCompletion(ChatCompletionsInput input, long timeoutMillis) {
+        if (restAccessLayerconfig == null || restAccessLayerconfig.getBaseRestURL() == null
+                || restAccessLayerconfig.getChatCompletionEndpoint() == null
+                || restAccessLayerconfig.getChatCompletionEndpoint().isBlank()) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                "Chat completion REST endpoint is not configured"));
+        }
+        try {
+            String payload = objectMapper.writeValueAsString(input);
+            HttpRequest request = makeHttpPostRequest(payload,
+                restAccessLayerconfig.getChatCompletionEndpoint(), timeoutMillis);
+            CompletableFuture<HttpResponse<String>> http = httpClient.sendAsync(request, BodyHandlers.ofString());
+            CompletableFuture<edu.jhuapl.trinity.data.messages.llm.ChatCompletionsOutput> result =
+                http.thenApply(resp -> {
+                    if (resp.statusCode() != SUCCESS_STATUS_CODE) {
+                        // Avoid logging/repeating a model response that might contain source text.
+                        throw new CompletionException(new IOException(
+                            "Chat completion HTTP " + resp.statusCode()));
+                    }
+                    try {
+                        return objectMapper.readValue(resp.body(),
+                            edu.jhuapl.trinity.data.messages.llm.ChatCompletionsOutput.class);
+                    } catch (IOException ex) {
+                        throw new CompletionException(ex);
+                    }
+                });
+            result.whenComplete((value, error) -> {
+                if (result.isCancelled()) http.cancel(true);
+            });
+            return result;
+        } catch (Exception ex) {
+            return CompletableFuture.failedFuture(ex);
+        }
     }
 
     //Text and Image REST calls
@@ -293,34 +350,43 @@ public enum RestAccessLayer {
 
     //Utilities
     public static void requestChatModels(Scene scene) {
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(restAccessLayerconfig.getBaseRestURL()
-                + restAccessLayerconfig.getChatModelsEndpoint()))
-            .timeout(Duration.ofSeconds(DEFAULT_TIMEOUT_SECONDS))
-            .header(CONTENT_TYPE, JSON)
+        HttpRequest request = authenticatedRequestBuilder(
+            restAccessLayerconfig.getChatModelsEndpoint(), TimeUnit.SECONDS.toMillis(DEFAULT_TIMEOUT_SECONDS))
             .GET()
             .build();
         httpClient.sendAsync(request, BodyHandlers.ofString())
             .thenAcceptAsync(resp -> {
                 if (resp.statusCode() != SUCCESS_STATUS_CODE) {
-                    new ChatModelsAliveCallback(scene).onFailure();
+                    LOG.warn("Chat model discovery HTTP {}", resp.statusCode());
+                    Platform.runLater(() -> new ChatModelsAliveCallback(scene).onFailure());
                 } else {
                     new ChatModelsAliveCallback(scene).processResponse(resp.body());
                 }
+            }).exceptionally(ex -> {
+                LOG.warn("Chat model discovery request failed", ex);
+                Platform.runLater(() -> new ChatModelsAliveCallback(scene).onFailure());
+                return null;
             });
     }
 
     public static void requestRestIsAlive(Scene scene) {
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(restAccessLayerconfig.getBaseRestURL()
-                + restAccessLayerconfig.getIsAliveEndpoint()))
-            .timeout(Duration.ofSeconds(DEFAULT_TIMEOUT_SECONDS))
-            .header(CONTENT_TYPE, JSON)
+        HttpRequest request = authenticatedRequestBuilder(
+            restAccessLayerconfig.getIsAliveEndpoint(), TimeUnit.SECONDS.toMillis(DEFAULT_TIMEOUT_SECONDS))
             .GET()
             .build();
         httpClient.sendAsync(request, BodyHandlers.ofString())
-            .thenApply(HttpResponse::body)
-            .thenAccept(new IsAliveCallback(scene)::processResponse);
+            .thenAcceptAsync(resp -> {
+                if (resp.statusCode() != SUCCESS_STATUS_CODE) {
+                    LOG.warn("Embeddings model discovery HTTP {}", resp.statusCode());
+                    new IsAliveCallback(scene).onFailure();
+                } else {
+                    new IsAliveCallback(scene).processResponse(resp.body());
+                }
+            }).exceptionally(ex -> {
+                LOG.warn("Embeddings model discovery request failed", ex);
+                new IsAliveCallback(scene).onFailure();
+                return null;
+            });
     }
 
     private static HttpRequest makeHttpPostRequest(String payload, String endPoint) {
@@ -328,12 +394,25 @@ public enum RestAccessLayer {
     }
 
     private static HttpRequest makeHttpPostRequest(String payload, String endPoint, long timeoutMillis) {
-        return HttpRequest.newBuilder()
-            .uri(URI.create(restAccessLayerconfig.getBaseRestURL() + endPoint))
-            .timeout(Duration.ofMillis(Math.max(1, timeoutMillis)))
-            .header(CONTENT_TYPE, JSON)
+        return authenticatedRequestBuilder(endPoint, timeoutMillis)
             .POST(BodyPublishers.ofString(payload))
             .build();
+    }
+
+    /** Shared by GET model discovery and POST inference/embedding requests. */
+    static HttpRequest.Builder authenticatedRequestBuilder(String endPoint, long timeoutMillis) {
+        RestAccessLayerConfig config = restAccessLayerconfig;
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+            .uri(URI.create(config.getBaseRestURL() + endPoint))
+            .timeout(Duration.ofMillis(Math.max(1, timeoutMillis)))
+            .header(CONTENT_TYPE, JSON);
+        if (config.getApiKey() != null && !config.getApiKey().isBlank()) {
+            builder.header(AUTHORIZATION, "Bearer " + config.getApiKey().strip());
+        }
+        if (config.getPortkey() != null && !config.getPortkey().isBlank()) {
+            builder.header(PORTKEY_API_KEY_HEADER, config.getPortkey().strip());
+        }
+        return builder;
     }
 
     private static boolean restServiceFailed(Scene scene) {

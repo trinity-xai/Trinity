@@ -5,8 +5,7 @@ import edu.jhuapl.trinity.css.StyleResourceProvider;
 import edu.jhuapl.trinity.data.files.FeatureCollectionFile;
 import edu.jhuapl.trinity.data.graph.GraphDirectedCollection;
 import edu.jhuapl.trinity.data.graph.construction.source.SourceDocumentSnapshot;
-import edu.jhuapl.trinity.data.graph.construction.source.SourceDocumentHierarchyBuilder;
-import edu.jhuapl.trinity.data.graph.construction.source.SourceHierarchyInitialLayout;
+import edu.jhuapl.trinity.data.graph.construction.source.SourceSemanticExtractionEngine;
 import edu.jhuapl.trinity.data.messages.llm.AiModel;
 import edu.jhuapl.trinity.data.messages.llm.AliveModels;
 import edu.jhuapl.trinity.data.messages.llm.ChatCaptionResponse;
@@ -14,6 +13,7 @@ import edu.jhuapl.trinity.data.messages.llm.ChatCompletionsInput;
 import edu.jhuapl.trinity.data.messages.llm.ChatMessage;
 import edu.jhuapl.trinity.data.messages.llm.Content;
 import edu.jhuapl.trinity.data.messages.llm.ChatCompletionsOutput;
+import edu.jhuapl.trinity.data.messages.llm.ChatCompletionChoice;
 import edu.jhuapl.trinity.data.messages.llm.EmbeddingsImageBatchInput;
 import edu.jhuapl.trinity.data.messages.llm.EmbeddingsImageData;
 import edu.jhuapl.trinity.data.messages.llm.EmbeddingsImageInput;
@@ -75,6 +75,8 @@ import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.PasswordField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SelectionMode;
 import javafx.scene.control.Separator;
@@ -123,6 +125,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.HashSet;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static edu.jhuapl.trinity.data.messages.llm.EmbeddingsImageUrl.imageUrlFromImage;
 import static edu.jhuapl.trinity.messages.RestAccessLayer.currentChatModel;
@@ -169,8 +174,8 @@ public class HyperdrivePane extends LitPathPane {
     ArrayList<File> textFilesList;
     ListView<EmbeddingsImageListItem> imageEmbeddingsListView;
     ListView<EmbeddingsTextListItem> textEmbeddingsListView;
-    private Button sourceHierarchyButton;
-    private Task<GraphDirectedCollection> sourceHierarchyTask;
+    private Button extractKnowledgeButton;
+    private Task<SourceSemanticExtractionEngine.Result> knowledgeExtractionTask;
 
     private record SourceDocumentChoice(String label, SourceDocumentSnapshot document) {
         @Override public String toString() { return label; }
@@ -187,6 +192,8 @@ public class HyperdrivePane extends LitPathPane {
     LandmarkImageBuilderBox landmarkImageBuilderBox;
     TextField embeddingsLocationTextField;
     TextField chatLocationTextField;
+    PasswordField apiKeyPasswordField;
+    PasswordField portkeyPasswordField;
     ChoiceBox<String> metricChoiceBox;
     AtomicInteger requestNumber;
     AtomicInteger batchNumber;
@@ -336,13 +343,13 @@ public class HyperdrivePane extends LitPathPane {
             textEmbeddingRequestIndicator.spin(false);
             textEmbeddingRequestIndicator.fadeBusy(true);
         });
-        MenuItem openSourceHierarchyItem = new MenuItem("Open Source Hierarchy in Context Graph");
-        openSourceHierarchyItem.setOnAction(e -> openSelectedSourceHierarchy());
+        MenuItem extractKnowledgeItem = new MenuItem("Extract Knowledge Graph 3D");
+        extractKnowledgeItem.setOnAction(e -> extractSelectedKnowledgeGraph());
         ContextMenu textEmbeddingsContextMenu =
-            new ContextMenu(openSourceHierarchyItem, selectAllTextMenuItem, setTextLabelItem,
+            new ContextMenu(extractKnowledgeItem, selectAllTextMenuItem, setTextLabelItem,
                 textEmbbedingsTextLandmarkCaptionItem,
                 imageEmbeddingsImageLandmarkCaptionItem, clearTextRequestsItem);
-        textEmbeddingsContextMenu.setOnShowing(e -> openSourceHierarchyItem.setDisable(
+        textEmbeddingsContextMenu.setOnShowing(e -> extractKnowledgeItem.setDisable(
             textEmbeddingsListView.getItems().stream().noneMatch(
                 item -> item.getSourceDocumentSnapshot() != null)));
         textEmbeddingsListView.setContextMenu(textEmbeddingsContextMenu);
@@ -377,7 +384,7 @@ public class HyperdrivePane extends LitPathPane {
             textOutstandingRequests.clear();
             textEmbeddingRequestIndicator.spin(false);
             textEmbeddingRequestIndicator.fadeBusy(true);
-            if (sourceHierarchyTask != null) sourceHierarchyTask.cancel();
+            if (knowledgeExtractionTask != null) knowledgeExtractionTask.cancel(true);
             currentTextFeatureList.clear();
             textEmbeddingsListView.getItems().clear();
             refreshTextFileCount();
@@ -412,14 +419,14 @@ public class HyperdrivePane extends LitPathPane {
                 new FeatureVectorEvent(FeatureVectorEvent.NEW_FEATURE_COLLECTION, fc));
         });
 
-        sourceHierarchyButton = new Button("Source Hierarchy 3D");
-        sourceHierarchyButton.setWrapText(true);
-        sourceHierarchyButton.setTextAlignment(TextAlignment.CENTER);
-        sourceHierarchyButton.setOnAction(e -> openSelectedSourceHierarchy());
+        extractKnowledgeButton = new Button("Extract Knowledge Graph 3D");
+        extractKnowledgeButton.setWrapText(true);
+        extractKnowledgeButton.setTextAlignment(TextAlignment.CENTER);
+        extractKnowledgeButton.setOnAction(e -> extractSelectedKnowledgeGraph());
         HBox textControlsBox = new HBox(10,
             getTextEmbeddingsButton, clearTextEmbeddingsButton,
             clearCompleteTextEmbeddingsButton, injectTextFeaturesButton,
-            sourceHierarchyButton
+            extractKnowledgeButton
         );
         textControlsBox.setAlignment(Pos.CENTER);
         textEmbeddingsBorderPane.setBottom(textControlsBox);
@@ -999,7 +1006,9 @@ public class HyperdrivePane extends LitPathPane {
         GridPane servicesGrid = new GridPane(20, 10);
         servicesGrid.setPadding(new Insets(10));
         servicesGrid.setAlignment(Pos.TOP_LEFT);
-        servicesTab.setContent(servicesGrid);
+        ScrollPane servicesScrollPane = new ScrollPane(servicesGrid);
+        servicesScrollPane.setFitToWidth(true);
+        servicesTab.setContent(servicesScrollPane);
         servicesGrid.addEventHandler(DragEvent.DRAG_OVER, event -> {
             if (ResourceUtils.canDragOverDirectory(event)) {
                 event.acceptTransferModes(TransferMode.COPY);
@@ -1200,22 +1209,54 @@ public class HyperdrivePane extends LitPathPane {
                 new HBox(10, refreshChatModelsButton, testChatModelButton, testVisionModelButton)),
             1, 1);
 
+        // Gateway credentials are optional, including for the unauthenticated OPAL service.
+        // PasswordField masks the values; a user must explicitly save to persist them to JSON.
+        apiKeyPasswordField = new PasswordField();
+        apiKeyPasswordField.setPromptText("Optional API key");
+        apiKeyPasswordField.setPrefWidth(500);
+        portkeyPasswordField = new PasswordField();
+        portkeyPasswordField.setPromptText("Optional Portkey API key");
+        portkeyPasswordField.setPrefWidth(400);
+        refreshServiceCredentials();
+
+        Button applyCredentialsButton = new Button("Apply Credentials");
+        applyCredentialsButton.setOnAction(e -> {
+            applyServiceCredentials();
+            notifyTerminalSuccess("REST service credentials applied for this session.", scene);
+        });
+        Button saveCredentialsButton = new Button("Save to Services Config");
+        saveCredentialsButton.setTooltip(new Tooltip(
+            "Stores API and Portkey credentials as plaintext in defaultRestAccessLayer.json"));
+        saveCredentialsButton.setOnAction(e -> {
+            applyServiceCredentials();
+            try {
+                RestAccessLayer.saveDefaultRestConfig();
+                notifyTerminalSuccess("REST service configuration saved to the services directory.", scene);
+            } catch (IOException ex) {
+                LOG.error("Failed to save REST configuration", ex);
+                notifyTerminalError("Could not save REST configuration; check services directory permissions.", scene);
+            }
+        });
+        servicesGrid.add(new VBox(5, new Label("API Key (Bearer)"), apiKeyPasswordField), 0, 2);
+        servicesGrid.add(new VBox(5, new Label("Portkey API Key"), portkeyPasswordField,
+            new HBox(10, applyCredentialsButton, saveCredentialsButton)), 1, 2);
+
         serviceDirVBox.setAlignment(Pos.CENTER_LEFT);
-        servicesGrid.add(serviceDirVBox, 0, 2);
+        servicesGrid.add(serviceDirVBox, 0, 3);
 
         Separator separator = new Separator();
         GridPane.setColumnSpan(separator, GridPane.REMAINING);
-        servicesGrid.add(separator, 0, 3);
+        servicesGrid.add(separator, 0, 4);
 
         requestsSpinnerVBox.setAlignment(Pos.TOP_LEFT);
         outstandingSpinnerVBox.setAlignment(Pos.TOP_LEFT);
         //@TODO SMP sorry for the magic numbers
         HBox requestsHBox = new HBox(75, requestsSpinnerVBox, outstandingSpinnerVBox);
         requestsHBox.setAlignment(Pos.TOP_LEFT);
-        servicesGrid.add(requestsHBox, 0, 4);
+        servicesGrid.add(requestsHBox, 0, 5);
 
         chunkingSpinnerVBox.setAlignment(Pos.CENTER_LEFT);
-        servicesGrid.add(chunkingSpinnerVBox, 1, 4);
+        servicesGrid.add(chunkingSpinnerVBox, 1, 5);
 
         textEmbeddingsBorderPane.addEventHandler(DragEvent.DRAG_OVER, event -> {
             if (ResourceUtils.canDragOver(event)) {
@@ -1249,7 +1290,7 @@ public class HyperdrivePane extends LitPathPane {
         scene.getRoot().addEventHandler(RestEvent.EMBEDDING_MODELS_ALIVE, event -> {
             AliveModels models = (AliveModels) event.object;
             embeddingsModelChoiceBox.getItems().clear();
-            for (AiModel model : models.getAlive_models()) {
+            for (AiModel model : models.getData()) {
                 embeddingsModelChoiceBox.getItems().add(model.getId());
             }
             if (embeddingsModelChoiceBox.getItems().contains(currentEmbeddingsModel)) {
@@ -1261,7 +1302,7 @@ public class HyperdrivePane extends LitPathPane {
         scene.getRoot().addEventHandler(RestEvent.CHAT_MODELS_ALIVE, event -> {
             AliveModels models = (AliveModels) event.object;
             chatModelChoiceBox.getItems().clear();
-            for (AiModel model : models.getAlive_models()) {
+            for (AiModel model : models.getData()) {
                 chatModelChoiceBox.getItems().add(model.getId());
             }
             if (chatModelChoiceBox.getItems().contains(currentChatModel)) {
@@ -1696,9 +1737,26 @@ public class HyperdrivePane extends LitPathPane {
         }
     }
 
+    private void applyServiceCredentials() {
+        if (RestAccessLayer.restAccessLayerconfig == null) return;
+        RestAccessLayer.restAccessLayerconfig.setApiKey(
+            apiKeyPasswordField.getText().isBlank() ? null : apiKeyPasswordField.getText().strip());
+        RestAccessLayer.restAccessLayerconfig.setPortkey(
+            portkeyPasswordField.getText().isBlank() ? null : portkeyPasswordField.getText().strip());
+    }
+
+    private void refreshServiceCredentials() {
+        if (RestAccessLayer.restAccessLayerconfig == null) return;
+        String apiKey = RestAccessLayer.restAccessLayerconfig.getApiKey();
+        String portkey = RestAccessLayer.restAccessLayerconfig.getPortkey();
+        apiKeyPasswordField.setText(apiKey == null ? "" : apiKey);
+        portkeyPasswordField.setText(portkey == null ? "" : portkey);
+    }
+
     private void applyServiceDir() {
         try {
             RestAccessLayer.loadDefaultRestConfig();
+            refreshServiceCredentials();
             embeddingsLocationTextField.setText(
                 RestAccessLayer.restAccessLayerconfig.getBaseRestURL() +
                     RestAccessLayer.restAccessLayerconfig.getImageEmbeddingsEndpoint()
@@ -2093,14 +2151,13 @@ public class HyperdrivePane extends LitPathPane {
     }
 
     /**
-     * Exposes the Phase 2.4 source hierarchy directly from imported Text chunks.
-     * Uses the immutable parse snapshot retained by LoadTextTask, rather than
-     * reading a potentially changed file with the user's current parse options.
-     * No embedding service or feature injection is required.
+     * Extract a semantic graph from the exact immutable text import snapshot.
+     * This explicitly calls the currently configured Hyperdrive chat service;
+     * simply importing text never initiates a language-model request.
      */
-    private void openSelectedSourceHierarchy() {
-        if (sourceHierarchyTask != null) {
-            notifyTerminalWarning("Source hierarchy construction is already running", scene);
+    private void extractSelectedKnowledgeGraph() {
+        if (knowledgeExtractionTask != null) {
+            knowledgeExtractionTask.cancel(true);
             return;
         }
         List<EmbeddingsTextListItem> selected =
@@ -2117,63 +2174,143 @@ public class HyperdrivePane extends LitPathPane {
             }
         }
         if (available.isEmpty()) {
-            notifyTerminalWarning("Select an imported document chunk in Hyperdrive Text first", scene);
+            notifyTerminalWarning("Import and select a text/PDF document in Hyperdrive first", scene);
+            return;
+        }
+        String model = currentChatModel;
+        if (model == null || model.isBlank()) {
+            notifyTerminalWarning("Select a Chat Model in Hyperdrive Services first", scene);
             return;
         }
         List<SourceDocumentChoice> choices = available.values().stream().map(source ->
             new SourceDocumentChoice(source.sourceName() + " (" + source.passages().size()
-                + " passages; revision " + source.documentRevision().substring(0,
-                    Math.min(8, source.documentRevision().length())) + ")", source)).toList();
+                + " passages)", source)).toList();
         SourceDocumentSnapshot source = choices.get(0).document();
         if (choices.size() > 1) {
             ChoiceDialog<SourceDocumentChoice> dialog = new ChoiceDialog<>(choices.get(0), choices);
-            dialog.setTitle("Source Hierarchy");
-            dialog.setHeaderText("Choose one imported document revision");
+            dialog.setTitle("Extract Knowledge Graph");
+            dialog.setHeaderText("Choose the imported document to analyze");
             dialog.setContentText("Document:");
             Optional<SourceDocumentChoice> choice = dialog.showAndWait();
             if (choice.isEmpty()) return;
             source = choice.get().document();
         }
+        int requests = SourceSemanticExtractionEngine.requestCount(source);
+        if (requests == 0) {
+            notifyTerminalWarning("The selected import contains no extractable passages", scene);
+            return;
+        }
+        String endpoint = RestAccessLayer.restAccessLayerconfig == null ? "(unconfigured)"
+            : RestAccessLayer.restAccessLayerconfig.getBaseRestURL()
+              + RestAccessLayer.restAccessLayerconfig.getChatCompletionEndpoint();
+        Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
+            "The imported prose will be sent to your configured Hyperdrive Chat endpoint.\n\n"
+            + "Document: " + source.sourceName() + "\n"
+            + "Passages: " + source.passages().size() + "\n"
+            + "Sequential model requests: " + requests + "\n"
+            + "Model: " + model + "\n"
+            + "Endpoint: " + endpoint + "\n\n"
+            + "The resulting claims will be marked UNREVIEWED and retain exact source quotes.\n"
+            + "Continue?", ButtonType.OK, ButtonType.CANCEL);
+        confirm.setTitle("Source-Grounded Knowledge Extraction");
+        confirm.setHeaderText("Extract entities and relations from ordinary prose");
+        if (confirm.showAndWait().filter(ButtonType.OK::equals).isEmpty()) return;
+
         final SourceDocumentSnapshot selectedSource = source;
-        Task<GraphDirectedCollection> task = new Task<>() {
-            @Override protected GraphDirectedCollection call() {
-                GraphDirectedCollection graph = SourceDocumentHierarchyBuilder.build(
-                    selectedSource, null, this::isCancelled);
-                SourceHierarchyInitialLayout.assign(graph, this::isCancelled);
-                return graph;
+        Task<SourceSemanticExtractionEngine.Result> task = new Task<>() {
+            @Override protected SourceSemanticExtractionEngine.Result call() throws Exception {
+                AtomicReference<CompletableFuture<ChatCompletionsOutput>> outstanding =
+                    new AtomicReference<>();
+                try {
+                    return SourceSemanticExtractionEngine.extract(selectedSource, model, prompt -> {
+                        if (isCancelled()) throw new java.util.concurrent.CancellationException();
+                        ChatCompletionsInput input = new ChatCompletionsInput();
+                        input.setModel(model);
+                        input.setMax_tokens(3072);
+                        input.setTemperature(0.0);
+                        input.setStream(false);
+                        ChatMessage userMessage = new ChatMessage();
+                        userMessage.setRole("user");
+                        Content content = new Content();
+                        content.setTypeByEnum(Content.TYPE_ENUM.text);
+                        content.setText(prompt);
+                        userMessage.addContent(content);
+                        input.getMessages().add(userMessage);
+                        CompletableFuture<ChatCompletionsOutput> future =
+                            RestAccessLayer.requestManagedChatCompletion(input, 180000L);
+                        outstanding.set(future);
+                        ChatCompletionsOutput output;
+                        try {
+                            output = future.get(185, TimeUnit.SECONDS);
+                        } catch (Exception failure) {
+                            future.cancel(true);
+                            throw failure;
+                        } finally {
+                            outstanding.compareAndSet(future, null);
+                            if (isCancelled()) future.cancel(true);
+                        }
+                        if (output == null || output.getChoices() == null || output.getChoices().isEmpty()) {
+                            throw new IllegalStateException("Chat model returned no extraction choices");
+                        }
+                        ChatCompletionChoice choice = output.getChoices().get(0);
+                        if ("length".equalsIgnoreCase(choice.getFinish_reason())) {
+                            throw new IllegalStateException("Chat extraction response was truncated; "
+                                + "try a model with a larger output limit");
+                        }
+                        String response = choice.getMessage() == null ? null
+                            : choice.getMessage().getContent();
+                        if ((response == null || response.isBlank())) response = choice.getText();
+                        if (response == null || response.isBlank()) {
+                            throw new IllegalStateException("Chat extraction response contains no text");
+                        }
+                        return response;
+                    }, this::isCancelled, (done, total) -> {
+                        updateProgress(done, total);
+                        updateMessage("Extracting " + done + " / " + total);
+                    });
+                } finally {
+                    CompletableFuture<ChatCompletionsOutput> active = outstanding.get();
+                    if (active != null && isCancelled()) active.cancel(true);
+                }
             }
         };
-        sourceHierarchyTask = task;
-        sourceHierarchyButton.setDisable(true);
-        sourceHierarchyButton.setText("Building Hierarchy...");
+        knowledgeExtractionTask = task;
+        extractKnowledgeButton.setText("Cancel Extraction");
+        task.messageProperty().addListener((obs, previous, message) -> {
+            if (knowledgeExtractionTask == task && message != null) {
+                extractKnowledgeButton.setText("Cancel - " + message);
+            }
+        });
         task.setOnSucceeded(e -> {
-            if (sourceHierarchyTask != task) return;
-            sourceHierarchyTask = null;
-            sourceHierarchyButton.setDisable(false);
-            sourceHierarchyButton.setText("Source Hierarchy 3D");
-            GraphDirectedCollection graph = task.getValue();
+            if (knowledgeExtractionTask != task) return;
+            knowledgeExtractionTask = null;
+            extractKnowledgeButton.setText("Extract Knowledge Graph 3D");
+            SourceSemanticExtractionEngine.Result result = task.getValue();
+            GraphDirectedCollection graph = result.graph();
             scene.getRoot().fireEvent(new GraphEvent(GraphEvent.NEW_GRAPHDIRECTED_COLLECTION, graph));
             scene.getRoot().fireEvent(new ApplicationEvent(ApplicationEvent.OPEN_CONTEXT_GRAPH));
-            notifyTerminalSuccess("Source hierarchy: " + selectedSource.sourceName() + " - "
-                + graph.getNodes().size() + " nodes, " + graph.getEdges().size()
-                + " typed containment edges. Select a node and use Inspect Hierarchy / Evidence.", scene);
+            notifyTerminalSuccess("Extracted knowledge graph: " + graph.getNodes().size()
+                + " entities, " + graph.getEdges().size() + " source-supported claims, "
+                + graph.getEvidenceRecords().size() + " quoted evidence spans; "
+                + result.rejectedRecords() + " rejected model records. "
+                + "Claims are UNREVIEWED. Select an edge and Inspect Claim Evidence.", scene);
         });
         task.setOnFailed(e -> {
-            if (sourceHierarchyTask != task) return;
-            sourceHierarchyTask = null;
-            sourceHierarchyButton.setDisable(false);
-            sourceHierarchyButton.setText("Source Hierarchy 3D");
-            LOG.error("Unable to build source hierarchy for {}", selectedSource.sourceName(), task.getException());
-            notifyTerminalError("Source hierarchy failed for " + selectedSource.sourceName()
-                + ": " + task.getException().getMessage(), scene);
+            if (knowledgeExtractionTask != task) return;
+            knowledgeExtractionTask = null;
+            extractKnowledgeButton.setText("Extract Knowledge Graph 3D");
+            LOG.error("Semantic extraction failed for {}", selectedSource.sourceName(), task.getException());
+            Throwable failure = task.getException();
+            notifyTerminalError("Knowledge extraction failed: "
+                + (failure == null ? "unknown error" : failure.getMessage()), scene);
         });
         task.setOnCancelled(e -> {
-            if (sourceHierarchyTask != task) return;
-            sourceHierarchyTask = null;
-            sourceHierarchyButton.setDisable(false);
-            sourceHierarchyButton.setText("Source Hierarchy 3D");
+            if (knowledgeExtractionTask != task) return;
+            knowledgeExtractionTask = null;
+            extractKnowledgeButton.setText("Extract Knowledge Graph 3D");
+            notifyTerminalWarning("Knowledge extraction cancelled", scene);
         });
-        Thread worker = new Thread(task, "trinity-source-hierarchy-build");
+        Thread worker = new Thread(task, "trinity-knowledge-extraction");
         worker.setDaemon(true);
         worker.start();
     }

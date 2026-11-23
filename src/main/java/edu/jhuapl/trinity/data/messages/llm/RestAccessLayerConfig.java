@@ -20,6 +20,8 @@ public class RestAccessLayerConfig extends MessageData {
           "messageType" : "RestAccessLayerConfig",
           "messageId" : 0,
           "baseRestURL" : "https://my.multimodal.model.org",
+          "apiKey" : "optional-provider-key",
+          "portkey" : "optional-portkey-gateway-key",
           "isAliveEndpoint" : "/embeddings/alive/",
           "imageEmbeddingsEndpoint" : "/embeddings/",
           "defaultImageModel" : "opensourceorg/embedding-model-name-version",
@@ -35,6 +37,8 @@ public class RestAccessLayerConfig extends MessageData {
 
     //<editor-fold defaultstate="collapsed" desc="Payload Fields">
     private String baseRestURL = null;
+    private String apiKey = null;
+    private String portkey = null;
     private String isAliveEndpoint = null;
     private String imageEmbeddingsEndpoint = null;
     private String defaultImageModel = DEFAULT_IMAGE_MODEL;
@@ -80,6 +84,24 @@ public class RestAccessLayerConfig extends MessageData {
      */
     public void setBaseRestURL(String baseRestURL) {
         this.baseRestURL = baseRestURL;
+    }
+
+    /** Optional API credential sent as Authorization: Bearer <apiKey>. */
+    public String getApiKey() {
+        return apiKey;
+    }
+
+    public void setApiKey(String apiKey) {
+        this.apiKey = apiKey;
+    }
+
+    /** Optional Portkey gateway credential sent as x-portkey-api-key. */
+    public String getPortkey() {
+        return portkey;
+    }
+
+    public void setPortkey(String portkey) {
+        this.portkey = portkey;
     }
 
     /**

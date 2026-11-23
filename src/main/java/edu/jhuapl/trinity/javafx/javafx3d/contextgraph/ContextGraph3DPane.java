@@ -94,7 +94,7 @@ public class ContextGraph3DPane extends StackPane {
     private ContextGraphProjectionMode displayedProjectionMode = ContextGraphProjectionMode.EUCLIDEAN;
     private final ContextGraphController graphController;
     private final ContextGraphInteractionController interactionController;
-    private final ContextGraphHierarchyInspector hierarchyInspector;
+    private final ContextGraphEvidenceInspector evidenceInspector;
     private ContextGraphControlsPane controlsPane;
     private double anchorX;
     private double anchorY;
@@ -105,7 +105,7 @@ public class ContextGraph3DPane extends StackPane {
     public ContextGraph3DPane(Scene scene) {
         graphController = new ContextGraphController(scene);
         interactionController = new ContextGraphInteractionController(scene);
-        hierarchyInspector = new ContextGraphHierarchyInspector(this);
+        evidenceInspector = new ContextGraphEvidenceInspector(this);
         poincareBoundary = new Sphere(graphController.getHyperbolicDisplayRadius(), 36);
         poincareBoundary.setDrawMode(DrawMode.LINE);
         poincareBoundary.setCullFace(CullFace.NONE);
@@ -197,8 +197,8 @@ public class ContextGraph3DPane extends StackPane {
         MenuItem navigatorItem = new MenuItem("Content Navigator");
         navigatorItem.setOnAction(e -> scene.getRoot().fireEvent(
             new ApplicationEvent(ApplicationEvent.SHOW_NAVIGATOR_PANE)));
-        MenuItem inspectHierarchyItem = new MenuItem("Inspect Hierarchy / Evidence...");
-        inspectHierarchyItem.setOnAction(e -> hierarchyInspector.show());
+        MenuItem inspectEvidenceItem = new MenuItem("Inspect Claim Evidence...");
+        inspectEvidenceItem.setOnAction(e -> evidenceInspector.show());
         Menu analysisTopology = new Menu("Analysis Topology (Opt-in)");
         ToggleGroup analysisToggles = new ToggleGroup();
         RadioMenuItem legacyAnalysis = new RadioMenuItem("Original / Legacy Topology");
@@ -237,12 +237,11 @@ public class ContextGraph3DPane extends StackPane {
         });
         CheckMenuItem diffuseTestItem = new CheckMenuItem("Diagnostic: Opaque Diffuse Materials");
         diffuseTestItem.setOnAction(e -> graphController.setDiagnosticDiffuseMaterials(diffuseTestItem.isSelected()));
-        graphMenu.getItems().addAll(controlsItem, navigatorItem, inspectHierarchyItem,
+        graphMenu.getItems().addAll(controlsItem, navigatorItem, inspectEvidenceItem,
             analysisTopology, projections, fitItem, focusSelectedItem,
             focusNeighborhoodItem, showAllItem, gridVisibleItem, clearDataItem, diffuseTestItem);
         graphMenu.setOnShowing(e -> {
-            inspectHierarchyItem.setDisable(graphController.getCurrentGraph() == null ||
-                (graphController.getSelectedNodeId() == null && graphController.getSelectedEdge() == null));
+            inspectEvidenceItem.setDisable(!evidenceInspector.canInspect());
             analysisTopology.setDisable(graphController.getCurrentGraph() == null);
         });
         subScene.setOnContextMenuRequested(e -> {
@@ -342,14 +341,14 @@ public class ContextGraph3DPane extends StackPane {
         subScene.setFocusTraversable(true);
         subScene.setOnMouseEntered(e -> subScene.requestFocus());
         subScene.addEventHandler(MouseEvent.MOUSE_PRESSED, e -> subScene.requestFocus());
-        scene.addEventHandler(GraphEvent.GRAPH_DATA_CLEARED, e -> hierarchyInspector.invalidate());
+        scene.addEventHandler(GraphEvent.GRAPH_DATA_CLEARED, e -> evidenceInspector.close());
         graphController.installEventHandlers();
         scene.addEventHandler(GraphEvent.NEW_GRAPHDIRECTED_COLLECTION, e -> {
             if (e.object instanceof edu.jhuapl.trinity.data.graph.GraphDirectedCollection graph) {
                 long eventStart = System.nanoTime();
                 System.out.printf("[CG-TIMING] graph event entered thread=%s%n", Thread.currentThread().getName());
                 clearSelectionCallouts();
-                hierarchyInspector.invalidate();
+                evidenceInspector.close();
                 legacyAnalysis.setSelected(true);
                 // Graph loading temporarily starts from source coordinates while the
                 // hyperbolic chart is prepared; the completed event will re-fit the chart.
@@ -744,7 +743,19 @@ public class ContextGraph3DPane extends StackPane {
                 detail(text, "Predicate", meaning.getPredicateId());
                 detail(text, "Origin", meaning.getOrigin());
                 detail(text, "Hierarchy scope", meaning.getHierarchyScopeId());
-                detail(text, "Evidence IDs", meaning.getEvidenceIds());
+                if (meaning.getEvidenceIds() != null && !meaning.getEvidenceIds().isEmpty()) {
+                    var graph = graphController.getCurrentGraph();
+                    if (graph != null && graph.getEvidenceRecords() != null) {
+                        String evidenceId = meaning.getEvidenceIds().get(0);
+                        graph.getEvidenceRecords().stream()
+                            .filter(ev -> evidenceId.equals(ev.getEvidenceId()))
+                            .findFirst().ifPresent(ev -> {
+                                detail(text, "Supporting quote", ev.getQuote());
+                                if (ev.getPageNumber() != null) detail(text, "Source page", ev.getPageNumber());
+                                detail(text, "Review status", ev.getReviewStatus());
+                            });
+                    }
+                }
             }
             appendProperties(text, edge.getRelationship().getProperties());
         }
