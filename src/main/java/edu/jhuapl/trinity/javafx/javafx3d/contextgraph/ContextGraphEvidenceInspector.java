@@ -140,6 +140,11 @@ final class ContextGraphEvidenceInspector {
             out.append("Predicate: ").append(semantics.getPredicateId()).append("\n");
             out.append("Origin: ").append(semantics.getOrigin()).append("\n");
             out.append("Source quote is not a factual verification; review each claim.\n");
+            if (edge.getRelationship().getProperties() != null
+                    && edge.getRelationship().getProperties().get("sourceQuote") instanceof String completeQuote) {
+                out.append("\nComplete quote across source passages:\n\"")
+                    .append(completeQuote).append("\"\n");
+            }
             appendEvidence(out, semantics.getEvidenceIds(), records);
         } else {
             out.append("No typed evidence for this relationship.\n");

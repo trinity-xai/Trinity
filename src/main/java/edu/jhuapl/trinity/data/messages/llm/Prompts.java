@@ -4,6 +4,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.io.InputStream;
+import java.io.FileNotFoundException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.List;
@@ -22,6 +26,11 @@ public enum Prompts {
     public static final String CAPTION_PROMPT_FILENAME = "captionPrompt.txt";
     public static final String AUTOCHOOSE_CAPTION_FILENAME = "autochooseCaptionPrompt.txt";
     public static final String AUTOCHOOSE_VARIABLE = "\\$CAPTION_CHOICES";
+    public static final String KNOWLEDGE_GRAPH_PROMPT_FILENAME = "knowledgeGraphExtractionPrompt.txt";
+    public static final String KNOWLEDGE_GRAPH_RECOVERY_PROMPT_FILENAME = "knowledgeGraphExtractionRecoveryPrompt.txt";
+    public static final String KNOWLEDGE_GRAPH_IDENTITY_PROMPT_FILENAME = "knowledgeGraphIdentityPrompt.txt";
+    public static final String KNOWLEDGE_GRAPH_LINKING_PROMPT_FILENAME = "knowledgeGraphLinkingPrompt.txt";
+    private static final String KNOWLEDGE_GRAPH_RESOURCE_ROOT = "/edu/jhuapl/trinity/prompts/";
     public static final String DEFAULT_CAPTION_PROMPT_TEXT =
         """
             Generate a text caption for this image. The caption you generate should be in the English language. The caption should be a noun limited to a single word.
@@ -85,6 +94,92 @@ public enum Prompts {
         }
         String message = Files.readString(file.toPath());
         return message;
+    }
+
+    /**
+     * Reload from the editable services directory for EACH extraction request.
+     * When no external file is installed, use the bundled text resource (never
+     * a hardcoded Java prompt). Editing an external file affects the next call.
+     */
+    public static String loadKnowledgeGraphExtractionPrompt(boolean recovery) throws IOException {
+        String filename = recovery ? KNOWLEDGE_GRAPH_RECOVERY_PROMPT_FILENAME
+            : KNOWLEDGE_GRAPH_PROMPT_FILENAME;
+        Path externalFile = Path.of(PROMPTS_DEFAULT_PATH).resolve(filename);
+        if (Files.exists(externalFile)) {
+            return Files.readString(externalFile, StandardCharsets.UTF_8);
+        }
+        try (InputStream bundled = Prompts.class.getResourceAsStream(
+                KNOWLEDGE_GRAPH_RESOURCE_ROOT + filename)) {
+            if (bundled == null) {
+                throw new FileNotFoundException("Missing knowledge graph extraction prompt: "
+                    + externalFile + " (no bundled fallback resource)");
+            }
+            return new String(bundled.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Editable document-wide prompts, loaded for every new request as with local extraction. */
+    public static String loadKnowledgeGraphIdentityPrompt() throws IOException {
+        return loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_IDENTITY_PROMPT_FILENAME);
+    }
+
+    public static String loadKnowledgeGraphLinkingPrompt() throws IOException {
+        return loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_LINKING_PROMPT_FILENAME);
+    }
+
+    private static String loadKnowledgeGraphStagePrompt(String filename) throws IOException {
+        Path externalFile = Path.of(PROMPTS_DEFAULT_PATH).resolve(filename);
+        if (Files.exists(externalFile)) {
+            return Files.readString(externalFile, StandardCharsets.UTF_8);
+        }
+        try (InputStream bundled = Prompts.class.getResourceAsStream(
+                KNOWLEDGE_GRAPH_RESOURCE_ROOT + filename)) {
+            if (bundled == null) {
+                throw new FileNotFoundException("Missing knowledge graph prompt: " + filename);
+            }
+            return new String(bundled.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Payloads are substituted last; embedded source text is never treated as a prompt variable. */
+    public static String insertKnowledgeGraphIdentityVariables(String template, String mentionsJson) {
+        if (template == null || !template.contains("$MENTIONS_JSON")) {
+            throw new IllegalArgumentException("Identity prompt must contain $MENTIONS_JSON");
+        }
+        return template.replace("$MENTIONS_JSON", java.util.Objects.requireNonNull(mentionsJson));
+    }
+
+    public static String insertKnowledgeGraphLinkingVariables(String template,
+            String entityCatalogJson, String existingClaimsJson, String sourceWindowsJson,
+            int maxRelations) {
+        if (template == null || !template.contains("$ENTITY_CATALOG_JSON")
+                || !template.contains("$EXISTING_CLAIMS_JSON")
+                || !template.contains("$SOURCE_WINDOWS_JSON")) {
+            throw new IllegalArgumentException("Linking prompt is missing required placeholders");
+        }
+        return template.replace("$MAX_RELATIONS", Integer.toString(maxRelations))
+            .replace("$ENTITY_CATALOG_JSON", java.util.Objects.requireNonNull(entityCatalogJson))
+            .replace("$EXISTING_CLAIMS_JSON", java.util.Objects.requireNonNull(existingClaimsJson))
+            .replace("$SOURCE_WINDOWS_JSON", java.util.Objects.requireNonNull(sourceWindowsJson));
+    }
+
+    /** Insert literal values; never use replaceAll with untrusted source text. */
+    public static String insertKnowledgeGraphVariables(String template, String sourceWindowsJson,
+            int maxEntities, int maxRelations) {
+        if (template == null || !template.contains("$SOURCE_WINDOWS_JSON")) {
+            throw new IllegalArgumentException(
+                "Knowledge graph prompt must include the $SOURCE_WINDOWS_JSON placeholder");
+        }
+        if (sourceWindowsJson == null) {
+            throw new IllegalArgumentException("Source window JSON is required");
+        }
+        // Apply metadata placeholders first; insert source JSON LAST so text
+        // inside the imported document is never interpreted as a variable.
+        return template.replace("$MAX_ENTITIES", Integer.toString(maxEntities))
+            .replace("$MAX_RELATIONS", Integer.toString(maxRelations))
+            .replace("$ENTITY_KINDS", "PERSON, ORGANIZATION, SYSTEM, PLACE, "
+                + "CONCEPT, EVENT, CLASS, TECHNIQUE, OTHER")
+            .replace("$SOURCE_WINDOWS_JSON", sourceWindowsJson);
     }
 
     public static String insertAutochooseChoices(String captionPrompt, List<String> choices) {
