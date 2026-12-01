@@ -9,7 +9,8 @@ import java.util.List;
 /**
  * Typed response contract for one chat-based semantic extraction window.
  * The prompt/schema describe the desired output; the extraction engine still
- * validates exact quotes, predicates, kinds and source offsets independently.
+ * validates supported predicates and entity kinds. The quote is an
+ * LLM-reported excerpt, not a separately verified exact source span.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -24,6 +25,7 @@ public record SourceSemanticExtractionResponse(
             @JsonProperty("kind") String kind,
             @JsonProperty("windowId") String windowId,
             @JsonProperty("passageId") String passageId,
+            @JsonProperty("blockId") String blockId,
             @JsonProperty("quote") String quote) { }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -36,5 +38,6 @@ public record SourceSemanticExtractionResponse(
             @JsonProperty("objectKind") String objectKind,
             @JsonProperty("windowId") String windowId,
             @JsonProperty("passageId") String passageId,
+            @JsonProperty("blockId") String blockId,
             @JsonProperty("quote") String quote) { }
 }

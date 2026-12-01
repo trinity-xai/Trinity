@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.jhuapl.trinity.data.messages.llm.Prompts;
 import edu.jhuapl.trinity.data.graph.GraphDirectedCollection;
+import edu.jhuapl.trinity.data.graph.semantics.GraphSemanticCatalog;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -26,15 +27,17 @@ import java.util.function.BooleanSupplier;
  * Source-grounded semantic extraction from ordinary prose. Ingestion passages
  * remain unchanged. Extraction windows can cross adjacent source passages only
  * when those passages have contiguous, verified offsets in canonical text.
- * A quote is anchored to one or more exact passage slices; it is never assigned
- * a fabricated global offset or page number.
+ * Extracted entities and relationships retain LLM-reported quotations without
+ * attempting to match them back to the source. The source document and request
+ * window are already known; unverified quotes have no invented text offsets.
  */
 public final class SourceSemanticExtractionEngine {
     /** Former fixed-window defaults are retained as aliases for compatibility. */
     public static final int WINDOW_CHARS = KnowledgeGraphExtractionConfig.defaults().maxWindowCharacters();
     public static final int WINDOW_OVERLAP = KnowledgeGraphExtractionConfig.defaults().overlapCharacters();
     public static final int MAX_BATCH_CHARS = WINDOW_CHARS;
-    private static final int MAX_OUTPUT_RECORDS_PER_BATCH = 40;
+    private static final int MAX_OUTPUT_RECORDS_PER_BATCH = 40; // Identity response limit only.
+    private static final int LINKING_ENDPOINTS_PER_RELATION = 2;
     private static final int LINK_WINDOWS_PER_REQUEST = 2;
     private static final int MAX_GLOBAL_CONTEXT_ENTITIES = 180;
     private static final int MAX_GLOBAL_CONTEXT_CLAIMS = 150;
@@ -64,14 +67,19 @@ public final class SourceSemanticExtractionEngine {
                          int extractedMentions, int extractedClaims, int rejectedRecords,
                          Map<String, Integer> rejectionReasons, int whitespaceRecovered,
                          int explicitAliases, int documentLinkClaims,
-                         int documentHierarchyClaims, int contextNamesOmitted) {
+                         int documentHierarchyClaims, int contextNamesOmitted,
+                         int endpointEntitiesRecovered, int endpointKindsInferred,
+                         int endpointKindsUnresolved, int endpointKindConflicts,
+                         int endpointKindsUpgraded, int newDocumentLinkEntities) {
         public Result { rejectionReasons = Map.copyOf(rejectionReasons); }
     }
 
-    /** One-window transport, JSON and exact-evidence diagnostic; never publishes a graph. */
+    /** One-window transport/JSON diagnostic; never publishes a graph. */
     public record Diagnostic(String windowId, int sourceCharacters, int acceptedEntities,
                              int acceptedRelations, int rejectedRecords,
-                             Map<String, Integer> rejectionReasons, int whitespaceRecovered) {
+                             Map<String, Integer> rejectionReasons, int whitespaceRecovered,
+                             int endpointEntitiesRecovered, int endpointKindsInferred,
+                             int endpointKindsUnresolved, int endpointKindConflicts) {
         public Diagnostic { rejectionReasons = Map.copyOf(rejectionReasons); }
     }
 
@@ -79,19 +87,38 @@ public final class SourceSemanticExtractionEngine {
     public record Segment(String passageId, int offsetWithinPassage,
                           int startInWindow, int endInWindow) { }
 
+    /** Stable within one source passage; offsets in the window refer to literal window text. */
+    public record SourceBlock(String blockId, String passageId, String kind,
+                              int startInWindow, int endInWindow) { }
+
     public record Window(String windowId, String passageId, int offsetWithinPassage,
-                         String text, List<Segment> segments) {
-        public Window { segments = List.copyOf(segments); }
+                         String text, List<Segment> segments, List<SourceBlock> blocks) {
+        public Window {
+            segments = List.copyOf(segments);
+            blocks = List.copyOf(blocks);
+        }
+        public Window(String windowId, String passageId, int offsetWithinPassage,
+                      String text, List<Segment> segments) {
+            this(windowId, passageId, offsetWithinPassage, text, segments, List.of());
+        }
     }
 
     private record NamedEvidence(String name, String kind, String windowId, String quote) { }
     private record IdentityPass(List<SourceSemanticGraphBuilder.SupportedAlias> aliases,
                                 Map<String, Integer> rejections) { }
+    private record KindReconciliation(List<SourceSemanticGraphBuilder.Mention> mentions,
+                                      List<SourceSemanticGraphBuilder.Claim> claims,
+                                      int namesUpgraded) { }
+    private record ClassificationReconciliation(List<SourceSemanticGraphBuilder.Mention> mentions,
+                                                List<SourceSemanticGraphBuilder.Claim> claims,
+                                                int kindsCorrected) { }
     private record Parsed(List<SourceSemanticGraphBuilder.Mention> mentions,
                           List<SourceSemanticGraphBuilder.Claim> claims, int rejectedRecords,
-                          Map<String, Integer> rejectionReasons, int whitespaceRecovered) { }
+                          Map<String, Integer> rejectionReasons, int whitespaceRecovered,
+                          int recoveredEndpointEntities, int inferredEndpointKinds,
+                          int unresolvedEndpointKinds, int endpointKindConflicts) { }
 
-    /** A successful anchor always carries the literal original source slice. */
+    /** Exact anchoring is retained only for conservative alias merging, not normal extraction. */
     private record AnchorMatch(String quote, List<SourceSemanticGraphBuilder.QuotePart> parts) { }
     private record AnchorResult(AnchorMatch match, String rejectionReason, boolean whitespaceRecovered) {
         private static AnchorResult rejected(String reason) { return new AnchorResult(null, reason, false); }
@@ -147,16 +174,20 @@ public final class SourceSemanticExtractionEngine {
         checkCancelled(cancelled);
         Parsed parsed;
         try {
-            parsed = parseBatch(response, batch);
+            parsed = parseBatch(response, batch, List.of(), List.of(),
+                config.maxEntities(), config.maxRelations(), false);
         } catch (JsonProcessingException | IllegalArgumentException malformed) {
             checkCancelled(cancelled);
+            String detail = responseContractDiagnostic(malformed);
             throw new IllegalStateException("Diagnostic window " + window.windowId()
-                + " failed JSON/evidence parsing (" + malformed.getClass().getSimpleName() + ")");
+                + " failed JSON parsing: " + detail, malformed);
         }
         checkCancelled(cancelled);
         return new Diagnostic(window.windowId(), window.text().length(),
             parsed.mentions().size(), parsed.claims().size(), parsed.rejectedRecords(),
-            parsed.rejectionReasons(), parsed.whitespaceRecovered());
+            parsed.rejectionReasons(), parsed.whitespaceRecovered(),
+            parsed.recoveredEndpointEntities(), parsed.inferredEndpointKinds(),
+            parsed.unresolvedEndpointKinds(), parsed.endpointKindConflicts());
     }
 
     /**
@@ -188,6 +219,13 @@ public final class SourceSemanticExtractionEngine {
         int completed = 0;
         int rejected = 0;
         int whitespaceRecovered = 0;
+        int endpointEntitiesRecovered = 0;
+        int endpointKindsInferred = 0;
+        int endpointKindsUnresolved = 0;
+        int endpointKindConflicts = 0;
+        int endpointKindsUpgraded = 0;
+        int classificationKindsCorrected = 0;
+        int newDocumentLinkEntities = 0;
         Map<String, Integer> rejectionReasons = new java.util.LinkedHashMap<>();
         List<SourceSemanticGraphBuilder.Mention> mentions = new ArrayList<>();
         List<SourceSemanticGraphBuilder.Claim> claims = new ArrayList<>();
@@ -207,25 +245,37 @@ public final class SourceSemanticExtractionEngine {
             checkCancelled(cancelled);
             Parsed parsed;
             try {
-                parsed = parseBatch(response, batch);
+                parsed = parseBatch(response, batch, mentions, claims,
+                    config.maxEntities(), config.maxRelations(), false);
             } catch (JsonProcessingException | IllegalArgumentException malformed) {
                 checkCancelled(cancelled);
                 throw new IllegalStateException("Knowledge extraction stopped at window "
                     + window.windowId() + " (" + window.text().length()
-                    + " source characters): the model did not return valid entities[] "
-                    + "and relations[] JSON (" + malformed.getClass().getSimpleName()
-                    + "). No automatic retries were made.");
+                    + " source characters): " + responseContractDiagnostic(malformed)
+                    + ". No automatic retries were made.", malformed);
             }
             mentions.addAll(parsed.mentions());
             claims.addAll(parsed.claims());
             rejected += parsed.rejectedRecords();
             whitespaceRecovered += parsed.whitespaceRecovered();
+            endpointEntitiesRecovered += parsed.recoveredEndpointEntities();
+            endpointKindsInferred += parsed.inferredEndpointKinds();
+            endpointKindsUnresolved += parsed.unresolvedEndpointKinds();
+            endpointKindConflicts += parsed.endpointKindConflicts();
             parsed.rejectionReasons().forEach((key, count) -> rejectionReasons.merge(key, count, Integer::sum));
             completed++;
             if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
                 mentions.size(), claims.size(), rejected, whitespaceRecovered, "Local extraction"));
         }
         checkCancelled(cancelled);
+        KindReconciliation localReconciliation = reconcileOtherKinds(mentions, claims);
+        mentions = new ArrayList<>(localReconciliation.mentions());
+        claims = new ArrayList<>(localReconciliation.claims());
+        endpointKindsUpgraded += localReconciliation.namesUpgraded();
+        ClassificationReconciliation localClasses = normalizeClassificationKinds(mentions, claims);
+        mentions = new ArrayList<>(localClasses.mentions());
+        claims = new ArrayList<>(localClasses.claims());
+        classificationKindsCorrected += localClasses.kindsCorrected();
         int documentLinkClaims = 0;
         int documentHierarchyClaims = 0;
         int contextNamesOmitted = 0;
@@ -256,17 +306,14 @@ public final class SourceSemanticExtractionEngine {
                 globalCatalog.putIfAbsent(key, new NamedEvidence(selectedName, name.kind(),
                     name.windowId(), name.quote()));
             }
-            Set<String> allowedNames = new HashSet<>(globalCatalog.keySet());
             int omissions = Math.max(0, globalCatalog.size() - MAX_GLOBAL_CONTEXT_ENTITIES);
             contextNamesOmitted = omissions;
-            List<Map<String, Object>> compactCatalog = globalCatalog.values().stream()
-                .limit(MAX_GLOBAL_CONTEXT_ENTITIES)
-                .map(name -> Map.<String, Object>of("name", name.name(), "kind", name.kind()))
-                .toList();
-            Set<String> suppliedNames = new HashSet<>();
-            for (Map<String, Object> name : compactCatalog) {
-                suppliedNames.add(SourceSemanticGraphBuilder.nameKey(
-                    (String) name.get("name"), (String) name.get("kind")));
+            // This is context supplied to the model, not a whitelist that can
+            // exclude entities newly discovered in the source windows.
+            List<Map<String, Object>> compactCatalog = new ArrayList<>();
+            for (NamedEvidence entry : globalCatalog.values()) {
+                if (compactCatalog.size() >= MAX_GLOBAL_CONTEXT_ENTITIES) break;
+                compactCatalog.add(Map.of("name", entry.name(), "kind", entry.kind()));
             }
             for (int start = 0; start < planned.size(); start += LINK_WINDOWS_PER_REQUEST) {
                 checkCancelled(cancelled);
@@ -279,41 +326,66 @@ public final class SourceSemanticExtractionEngine {
                 checkCancelled(cancelled);
                 Parsed linked;
                 try {
-                    linked = parseBatch(response, group);
+                    linked = parseBatch(response, group, mentions, claims,
+                        Math.max(config.maxEntities(),
+                            LINKING_ENDPOINTS_PER_RELATION * config.maxRelations()),
+                        config.maxRelations(), true);
                 } catch (JsonProcessingException | IllegalArgumentException malformed) {
+                    String detail = responseContractDiagnostic(malformed);
                     throw new IllegalStateException("Document-wide relationship discovery failed in "
-                        + group.get(0).windowId() + " (" + malformed.getClass().getSimpleName()
-                        + "); no partial graph was published", malformed);
+                        + group.get(0).windowId() + ": " + detail
+                        + "; no partial graph was published", malformed);
                 }
                 rejected += linked.rejectedRecords();
                 whitespaceRecovered += linked.whitespaceRecovered();
+                endpointEntitiesRecovered += linked.recoveredEndpointEntities();
+                endpointKindsInferred += linked.inferredEndpointKinds();
+                endpointKindsUnresolved += linked.unresolvedEndpointKinds();
+                endpointKindConflicts += linked.endpointKindConflicts();
                 linked.rejectionReasons().forEach((key, count) -> rejectionReasons.merge(
                     "document-linking: " + key, count, Integer::sum));
+                Set<String> linkedEndpointKeys = new HashSet<>();
                 for (SourceSemanticGraphBuilder.Claim claim : linked.claims()) {
                     String subject = canonical.getOrDefault(
                         SourceSemanticGraphBuilder.nameKey(claim.subject(), claim.subjectKind()), claim.subject());
                     String object = canonical.getOrDefault(
                         SourceSemanticGraphBuilder.nameKey(claim.object(), claim.objectKind()), claim.object());
-                    if (!allowedNames.contains(SourceSemanticGraphBuilder.nameKey(subject, claim.subjectKind()))
-                            || !allowedNames.contains(SourceSemanticGraphBuilder.nameKey(object, claim.objectKind()))
-                            || !suppliedNames.contains(SourceSemanticGraphBuilder.nameKey(subject, claim.subjectKind()))
-                            || !suppliedNames.contains(SourceSemanticGraphBuilder.nameKey(object, claim.objectKind()))) {
-                        reject(rejectionReasons, "document-linking: endpoint not in supplied entity catalog");
-                        rejected++;
-                        continue;
-                    }
                     if (subject.equalsIgnoreCase(object) && claim.subjectKind().equals(claim.objectKind())) {
                         reject(rejectionReasons, "document-linking: self relationship");
                         rejected++;
                         continue;
                     }
-                    claims.add(new SourceSemanticGraphBuilder.Claim(subject, claim.subjectKind(),
-                        claim.predicate(), object, claim.objectKind(), claim.passageId(),
-                        claim.quote(), claim.offsetWithinPassage(), claim.quoteParts(),
-                        "DOCUMENT_LINKING"));
+                    SourceSemanticGraphBuilder.Claim accepted = new SourceSemanticGraphBuilder.Claim(
+                        subject, claim.subjectKind(), claim.predicate(), object, claim.objectKind(),
+                        claim.passageId(), claim.quote(), claim.offsetWithinPassage(),
+                        claim.quoteParts(), "DOCUMENT_LINKING");
+                    claims.add(accepted);
                     documentLinkClaims++;
-                    if (Set.of("PART_OF", "MEMBER_OF", "SUBCLASS_OF", "INSTANCE_OF")
+                    if (Set.of("PART_OF", "SUBCLASS_OF", "INSTANCE_OF")
                             .contains(claim.predicate())) documentHierarchyClaims++;
+                    linkedEndpointKeys.add(SourceSemanticGraphBuilder.nameKey(subject, claim.subjectKind()));
+                    linkedEndpointKeys.add(SourceSemanticGraphBuilder.nameKey(object, claim.objectKind()));
+                }
+                // The model may discover a source-supported entity during the
+                // relationship pass. Preserve it and its reported evidence rather
+                // than rejecting the relationship against an earlier snapshot.
+                for (SourceSemanticGraphBuilder.Mention mention : linked.mentions()) {
+                    String selected = canonical.getOrDefault(
+                        SourceSemanticGraphBuilder.nameKey(mention.name(), mention.kind()), mention.name());
+                    String key = SourceSemanticGraphBuilder.nameKey(selected, mention.kind());
+                    if (!linkedEndpointKeys.contains(key)) continue;
+                    mentions.add(new SourceSemanticGraphBuilder.Mention(selected, mention.kind(),
+                        mention.passageId(), mention.quote(), mention.offsetWithinPassage(), mention.quoteParts()));
+                    if (!globalCatalog.containsKey(key)) {
+                        globalCatalog.put(key, new NamedEvidence(selected, mention.kind(),
+                            group.get(0).windowId(), mention.quote()));
+                        newDocumentLinkEntities++;
+                        if (compactCatalog.size() < MAX_GLOBAL_CONTEXT_ENTITIES) {
+                            compactCatalog.add(Map.of("name", selected, "kind", mention.kind()));
+                        } else {
+                            contextNamesOmitted++;
+                        }
+                    }
                 }
                 completed++;
                 if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
@@ -322,8 +394,21 @@ public final class SourceSemanticExtractionEngine {
             }
         }
         checkCancelled(cancelled);
+        KindReconciliation finalReconciliation = reconcileOtherKinds(mentions, claims);
+        mentions = finalReconciliation.mentions();
+        claims = finalReconciliation.claims();
+        endpointKindsUpgraded += finalReconciliation.namesUpgraded();
+        ClassificationReconciliation finalClasses = normalizeClassificationKinds(mentions, claims);
+        mentions = new ArrayList<>(finalClasses.mentions());
+        claims = new ArrayList<>(finalClasses.claims());
+        classificationKindsCorrected += finalClasses.kindsCorrected();
         GraphDirectedCollection graph = SourceSemanticGraphBuilder.build(source, model,
             mentions, claims, rejected, verifiedAliases);
+        for (var node : graph.getNodes()) {
+            if ("OTHER".equals(node.getNodeKind())) {
+                node.getProperties().put("entityKindReviewRecommended", true);
+            }
+        }
         // Record the actual runtime settings for later comparisons and audits.
         if (graph.getRunProvenance() != null) {
             Map<String, Object> params = new java.util.LinkedHashMap<>(
@@ -335,23 +420,35 @@ public final class SourceSemanticExtractionEngine {
             params.put("maxRelationsPerRequest", config.maxRelations());
             params.put("extractionRequests", completed);
             params.put("extractionRejectionReasons", Map.copyOf(rejectionReasons));
-            params.put("whitespaceRecoveredEvidenceRecords", whitespaceRecovered);
+            params.put("aliasWhitespaceRecoveredEvidenceRecords", whitespaceRecovered);
+            params.put("quoteValidation", "NONE_FOR_ENTITIES_AND_RELATIONSHIPS");
             params.put("documentWideAnalysis", config.documentWideAnalysis());
             params.put("acceptedExplicitEntityAliases", verifiedAliases.size());
             params.put("documentLinkCandidateClaims", documentLinkClaims);
             params.put("documentHierarchyCandidateClaims", documentHierarchyClaims);
             params.put("documentCatalogNamesOmitted", contextNamesOmitted);
+            params.put("relationEndpointEntitiesRecovered", endpointEntitiesRecovered);
+            params.put("relationEndpointKindsInferred", endpointKindsInferred);
+            params.put("relationEndpointKindsUnresolved", endpointKindsUnresolved);
+            params.put("relationEndpointKindConflicts", endpointKindConflicts);
+            params.put("unresolvedKindsUpgradedFromLaterEvidence", endpointKindsUpgraded);
+            params.put("newDocumentLinkEntities", newDocumentLinkEntities);
+            params.put("classificationEndpointKindsNormalized", classificationKindsCorrected);
+            params.put("classificationKindPolicy", "INSTANCE_OF object and SUBCLASS_OF endpoints are CLASS; no new classification edges inferred");
+            params.put("endpointIdentityPolicy", "Exact normalized names and unique known kinds only; ambiguous identities remain separate");
             graph.getRunProvenance().setParameters(params);
         }
         if (graph.getEdges().isEmpty()) {
-            throw new IllegalStateException("No quoted, evidence-backed relationships were extracted. "
+            throw new IllegalStateException("No canonical relationships were extracted. "
                 + "The source may lack explicit relationships or the selected model may not follow "
                 + "the requested JSON contract. Completed " + completed + " model requests; "
                 + "rejected " + rejected + " model records.");
         }
         return new Result(graph, completed, mentions.size(), claims.size(), rejected,
             rejectionReasons, whitespaceRecovered, verifiedAliases.size(), documentLinkClaims,
-            documentHierarchyClaims, contextNamesOmitted);
+            documentHierarchyClaims, contextNamesOmitted, endpointEntitiesRecovered,
+            endpointKindsInferred, endpointKindsUnresolved, endpointKindConflicts,
+            endpointKindsUpgraded, newDocumentLinkEntities);
     }
 
     private static List<NamedEvidence> nameCatalog(
@@ -375,6 +472,17 @@ public final class SourceSemanticExtractionEngine {
             String name, String kind, String passageId, int offset, String quote) {
         String key = SourceSemanticGraphBuilder.nameKey(name, kind);
         if (names.containsKey(key)) return;
+        if (offset < 0) {
+            // No quotation search: use the window that produced the extraction as
+            // approximate context for conservative, separately verified aliases.
+            for (Window window : windows) {
+                if (window.passageId().equals(passageId)) {
+                    names.put(key, new NamedEvidence(name, kind, window.windowId(),
+                        quote == null ? "" : quote));
+                    return;
+                }
+            }
+        }
         for (Window window : windows) {
             for (Segment segment : window.segments()) {
                 if (!segment.passageId().equals(passageId)
@@ -590,6 +698,10 @@ public final class SourceSemanticExtractionEngine {
     private static void addWindows(List<Window> output, String text,
             List<SourceDocumentSnapshot.Passage> passages, int base, boolean exact,
             KnowledgeGraphExtractionConfig config) {
+        Map<String, List<SourceBlock>> blocksByPassage = new LinkedHashMap<>();
+        for (var passage : passages) {
+            blocksByPassage.put(passage.passageId(), sourceBlocks(passage));
+        }
         for (int start = 0; start < text.length();) {
             int end = safeBoundary(text, Math.min(text.length(), start + config.maxWindowCharacters()));
             if (config.windowStrategy() == KnowledgeGraphExtractionConfig.WindowStrategy.SEMANTIC
@@ -613,8 +725,23 @@ public final class SourceSemanticExtractionEngine {
                 throw new IllegalStateException("Extraction window cannot be mapped to exact passages");
             }
             Segment first = parts.get(0);
+            List<SourceBlock> blocks = new ArrayList<>();
+            for (var passage : passages) {
+                int passageStart = exact ? passage.startOffset() - base : 0;
+                for (SourceBlock sourceBlock : blocksByPassage.get(passage.passageId())) {
+                    // Source block offsets are local to original passage; project onto this window.
+                    int originalStart = passageStart + sourceBlock.startInWindow();
+                    int originalEnd = passageStart + sourceBlock.endInWindow();
+                    int visibleStart = Math.max(originalStart, start);
+                    int visibleEnd = Math.min(originalEnd, end);
+                    if (visibleStart < visibleEnd) {
+                        blocks.add(new SourceBlock(sourceBlock.blockId(), passage.passageId(),
+                            sourceBlock.kind(), visibleStart - start, visibleEnd - start));
+                    }
+                }
+            }
             output.add(new Window("w" + (output.size() + 1), first.passageId(),
-                first.offsetWithinPassage(), text.substring(start, end), parts));
+                first.offsetWithinPassage(), text.substring(start, end), parts, blocks));
             if (end == text.length()) break;
             int next = safeBoundary(text, end - config.overlapCharacters());
             if (config.windowStrategy() == KnowledgeGraphExtractionConfig.WindowStrategy.SEMANTIC) {
@@ -622,6 +749,46 @@ public final class SourceSemanticExtractionEngine {
             }
             start = Math.max(start + 1, next);
         }
+    }
+
+
+    /** Generic plain-text/Markdown block segmentation; no document-specific field names. */
+    private static List<SourceBlock> sourceBlocks(SourceDocumentSnapshot.Passage passage) {
+        String text = passage.text();
+        List<SourceBlock> blocks = new ArrayList<>();
+        int openStart = -1;
+        int cursor = 0;
+        while (cursor < text.length()) {
+            int newline = text.indexOf('\n', cursor);
+            int lineEnd = newline < 0 ? text.length() : newline + 1;
+            String line = text.substring(cursor, lineEnd).strip();
+            boolean blank = line.isEmpty();
+            boolean separate = line.startsWith("|") || line.startsWith("#")
+                || line.startsWith("- ") || line.startsWith("* ");
+            if (blank || separate) {
+                if (openStart >= 0) {
+                    blocks.add(sourceBlock(passage.passageId(), "PARAGRAPH", openStart, cursor));
+                    openStart = -1;
+                }
+                if (separate) {
+                    String kind = line.startsWith("|") ? "TABLE_ROW"
+                        : line.startsWith("#") ? "HEADING" : "LIST_ITEM";
+                    blocks.add(sourceBlock(passage.passageId(), kind, cursor, lineEnd));
+                }
+            } else if (openStart < 0) {
+                openStart = cursor;
+            }
+            cursor = lineEnd;
+        }
+        if (openStart >= 0) {
+            blocks.add(sourceBlock(passage.passageId(), "PARAGRAPH", openStart, text.length()));
+        }
+        return blocks;
+    }
+
+    private static SourceBlock sourceBlock(String passageId, String kind, int start, int end) {
+        return new SourceBlock(SourceDocumentIdentity.structuralId("semantic-source-block",
+            passageId, Integer.toString(start), Integer.toString(end)), passageId, kind, start, end);
     }
 
     /**
@@ -690,24 +857,57 @@ public final class SourceSemanticExtractionEngine {
             MAPPER.writeValueAsString(supplied), config.maxEntities(), config.maxRelations());
     }
 
-    private static Parsed parseBatch(String response, List<Window> windows) throws JsonProcessingException {
+    /**
+     * Each ordinary extraction response honors the configured entity and
+     * relationship limits. Document-wide linking is different: up to two
+     * previously unknown endpoint entities can be named for every relationship.
+     * Accepting those declared endpoints is not an unbounded model-generated
+     * predicate or entity discovery mechanism.
+     */
+    private static Parsed parseBatch(String response, List<Window> windows,
+            List<SourceSemanticGraphBuilder.Mention> previousMentions,
+            List<SourceSemanticGraphBuilder.Claim> previousClaims,
+            int maxEntities, int maxRelations, boolean documentLinking)
+            throws JsonProcessingException {
         if (response == null || response.isBlank()) {
             throw new IllegalArgumentException("Chat model returned an empty semantic extraction response");
         }
         JsonNode root = parseJsonObject(response);
-        JsonNode entities = root.path("entities");
-        JsonNode relations = root.path("relations");
-        if (!entities.isArray() || !relations.isArray()
-                || entities.size() > MAX_OUTPUT_RECORDS_PER_BATCH
-                || relations.size() > MAX_OUTPUT_RECORDS_PER_BATCH) {
-            throw new IllegalArgumentException("Response needs bounded entities[] and relations[] arrays");
+        JsonNode entities = root.get("entities");
+        JsonNode relations = root.get("relations");
+        // In linking only, explicit relation endpoints can supply the entity
+        // identities. The normal parser already derives the missing mentions.
+        if (documentLinking && entities == null && relations != null && relations.isArray()) {
+            entities = MAPPER.createArrayNode();
+        }
+        if (entities == null || !entities.isArray() || relations == null || !relations.isArray()) {
+            throw new IllegalArgumentException("Response contract: expected entities[] and relations[]"
+                + " arrays; received entities=" + jsonFieldShape(entities)
+                + ", relations=" + jsonFieldShape(relations)
+                + ", rootKeys=" + safeJsonKeys(root));
+        }
+        if (entities.size() > maxEntities || relations.size() > maxRelations) {
+            throw new IllegalArgumentException("Response contract: entities[] count=" + entities.size()
+                + " (allowed " + maxEntities + "), relations[] count=" + relations.size()
+                + " (allowed " + maxRelations + "), phase="
+                + (documentLinking ? "document-linking" : "extraction"));
         }
         List<SourceSemanticGraphBuilder.Mention> mentions = new ArrayList<>();
         List<SourceSemanticGraphBuilder.Claim> claims = new ArrayList<>();
         Map<String, Integer> reasons = new LinkedHashMap<>();
-        int whitespaceRecovered = 0;
+        Map<String, Set<String>> knownKinds = new LinkedHashMap<>();
+        Set<String> knownEntityKeys = new HashSet<>();
+        for (SourceSemanticGraphBuilder.Mention existing : previousMentions) {
+            recordKind(knownKinds, knownEntityKeys, existing.name(), existing.kind());
+        }
+        for (SourceSemanticGraphBuilder.Claim existing : previousClaims) {
+            recordKind(knownKinds, knownEntityKeys, existing.subject(), existing.subjectKind());
+            recordKind(knownKinds, knownEntityKeys, existing.object(), existing.objectKind());
+        }
+        int[] kindDiagnostics = new int[3]; // inferred, unresolved, explicit conflict
+        int recoveredEndpointEntities = 0;
         for (JsonNode item : entities) {
-            if (!textFieldsOrAbsent(item, "name", "kind", "windowId", "passageId", "quote")) {
+            if (!textFieldsOrAbsent(item, "name", "kind", "windowId", "passageId", "blockId", "quote")) {
                 reject(reasons, "entity: invalid JSON field types");
                 continue;
             }
@@ -718,26 +918,22 @@ public final class SourceSemanticExtractionEngine {
                 reject(reasons, "entity: incompatible JSON fields");
                 continue;
             }
-            String name = record.name();
-            String kind = kind(record.kind());
-            String quote = record.quote();
-            if (!validName(name)) reject(reasons, "entity: invalid name");
-            else if (kind == null) reject(reasons, "entity: invalid kind");
-            else {
-                AnchorResult anchored = anchor(windows, record.windowId(), record.passageId(), quote);
-                if (anchored.rejectionReason() != null) reject(reasons, "entity: " + anchored.rejectionReason());
-                else {
-                    AnchorMatch match = anchored.match();
-                    var first = match.parts().get(0);
-                    mentions.add(new SourceSemanticGraphBuilder.Mention(name.strip(), kind,
-                        first.passageId(), match.quote(), first.offsetWithinPassage(), match.parts()));
-                    if (anchored.whitespaceRecovered()) whitespaceRecovered++;
-                }
+            if (!validName(record.name())) {
+                reject(reasons, "entity: invalid name");
+                continue;
             }
+            String name = record.name().strip();
+            String entityKind = endpointKind(name, record.kind(), knownKinds, kindDiagnostics);
+            Window sourceWindow = reportedWindow(windows, record.windowId());
+            String quote = record.quote() == null ? "" : record.quote();
+            var part = new SourceSemanticGraphBuilder.QuotePart(sourceWindow.passageId(), quote, -1);
+            mentions.add(new SourceSemanticGraphBuilder.Mention(name, entityKind,
+                sourceWindow.passageId(), quote, -1, List.of(part)));
+            recordKind(knownKinds, knownEntityKeys, name, entityKind);
         }
         for (JsonNode item : relations) {
             if (!textFieldsOrAbsent(item, "subject", "subjectKind", "predicate", "object",
-                    "objectKind", "windowId", "passageId", "quote")) {
+                    "objectKind", "windowId", "passageId", "blockId", "quote")) {
                 reject(reasons, "relation: invalid JSON field types");
                 continue;
             }
@@ -748,33 +944,247 @@ public final class SourceSemanticExtractionEngine {
                 reject(reasons, "relation: incompatible JSON fields");
                 continue;
             }
-            String subject = record.subject();
-            String subjectKind = kind(record.subjectKind());
-            String object = record.object();
-            String objectKind = kind(record.objectKind());
-            String predicate = record.predicate();
-            String quote = record.quote();
-            if (!validName(subject) || !validName(object)) reject(reasons, "relation: invalid endpoint name");
-            else if (subjectKind == null || objectKind == null) reject(reasons, "relation: invalid endpoint kind");
-            else if (!SourceSemanticGraphBuilder.validPredicate(predicate)
-                    || List.of("IS_A", "CONTAINS", "MENTIONED_IN", "DERIVED_FROM",
-                        "UMAP_FUZZY_ASSOCIATION").contains(predicate)) {
-                reject(reasons, "relation: invalid or reserved predicate");
-            } else {
-                AnchorResult anchored = anchor(windows, record.windowId(), record.passageId(), quote);
-                if (anchored.rejectionReason() != null) reject(reasons, "relation: " + anchored.rejectionReason());
-                else {
-                    AnchorMatch match = anchored.match();
-                    var first = match.parts().get(0);
-                    claims.add(new SourceSemanticGraphBuilder.Claim(subject.strip(), subjectKind,
-                        predicate, object.strip(), objectKind, first.passageId(), match.quote(),
-                        first.offsetWithinPassage(), match.parts()));
-                    if (anchored.whitespaceRecovered()) whitespaceRecovered++;
-                }
+            if (!validName(record.subject()) || !validName(record.object())) {
+                reject(reasons, "relation: invalid endpoint name");
+                continue;
             }
+            String predicate = GraphSemanticCatalog.canonicalExtractedPredicate(record.predicate());
+            if (predicate == null) {
+                String label = record.predicate() == null ? "null"
+                    : record.predicate().strip().replaceAll("[\r\n\t]", " ");
+                if (label.length() > 80) label = label.substring(0, 80);
+                String locator = record.blockId() == null ? record.windowId() : record.blockId();
+                reject(reasons, "relation: unmappable predicate [" + label + "] at " + locator);
+                continue;
+            }
+            String subject = record.subject().strip();
+            String object = record.object().strip();
+            String subjectKind = endpointKind(subject, record.subjectKind(), knownKinds, kindDiagnostics);
+            String objectKind = endpointKind(object, record.objectKind(), knownKinds, kindDiagnostics);
+            Window sourceWindow = reportedWindow(windows, record.windowId());
+            String quote = record.quote() == null ? "" : record.quote();
+            var part = new SourceSemanticGraphBuilder.QuotePart(sourceWindow.passageId(), quote, -1);
+            claims.add(new SourceSemanticGraphBuilder.Claim(subject, subjectKind, predicate,
+                object, objectKind, sourceWindow.passageId(), quote, -1, List.of(part)));
+            // Relationship-discovered endpoints get the same document/window
+            // provenance as the claim and become real mention candidates.
+            if (knownEntityKeys.add(SourceSemanticGraphBuilder.nameKey(subject, subjectKind))) {
+                mentions.add(new SourceSemanticGraphBuilder.Mention(subject, subjectKind,
+                    sourceWindow.passageId(), quote, -1, List.of(part)));
+                recoveredEndpointEntities++;
+            }
+            recordKind(knownKinds, knownEntityKeys, subject, subjectKind);
+            if (knownEntityKeys.add(SourceSemanticGraphBuilder.nameKey(object, objectKind))) {
+                mentions.add(new SourceSemanticGraphBuilder.Mention(object, objectKind,
+                    sourceWindow.passageId(), quote, -1, List.of(part)));
+                recoveredEndpointEntities++;
+            }
+            recordKind(knownKinds, knownEntityKeys, object, objectKind);
         }
         int rejected = reasons.values().stream().mapToInt(Integer::intValue).sum();
-        return new Parsed(mentions, claims, rejected, Map.copyOf(reasons), whitespaceRecovered);
+        return new Parsed(mentions, claims, rejected, Map.copyOf(reasons), 0,
+            recoveredEndpointEntities, kindDiagnostics[0], kindDiagnostics[1], kindDiagnostics[2]);
+    }
+
+    /** Avoid including model text or source content in user-facing errors. */
+    private static String responseContractDiagnostic(Exception malformed) {
+        if (malformed instanceof IllegalArgumentException
+                && malformed.getMessage() != null
+                && malformed.getMessage().startsWith("Response contract:")) {
+            return malformed.getMessage();
+        }
+        return malformed.getClass().getSimpleName();
+    }
+
+    private static String jsonFieldShape(JsonNode node) {
+        if (node == null) return "missing";
+        if (node.isNull()) return "null";
+        if (node.isArray()) return "array(" + node.size() + ")";
+        if (node.isObject()) return "object";
+        if (node.isTextual()) return "string";
+        if (node.isNumber()) return "number";
+        if (node.isBoolean()) return "boolean";
+        return "other";
+    }
+
+    /** Log field names only, never source text or generated quotations. */
+    private static String safeJsonKeys(JsonNode root) {
+        List<String> keys = new ArrayList<>();
+        var fields = root.fieldNames();
+        while (fields.hasNext() && keys.size() < 10) {
+            String name = fields.next().replaceAll("[^A-Za-z0-9_]", "?");
+            keys.add(name.substring(0, Math.min(name.length(), 32)));
+        }
+        return keys.toString();
+    }
+
+    private static void recordKind(Map<String, Set<String>> byName, Set<String> entityKeys,
+            String name, String kind) {
+        byName.computeIfAbsent(SourceSemanticGraphBuilder.normalizeName(name),
+            ignored -> new HashSet<>()).add(kind);
+        entityKeys.add(SourceSemanticGraphBuilder.nameKey(name, kind));
+    }
+
+    private static String endpointKind(String name, String reportedKind,
+            Map<String, Set<String>> knownKinds, int[] diagnostics) {
+        String reported = kind(reportedKind);
+        Set<String> previouslySeen = knownKinds.get(SourceSemanticGraphBuilder.normalizeName(name));
+        if ((reported == null || "OTHER".equals(reported))
+                && previouslySeen != null && previouslySeen.size() == 1) {
+            String inferred = previouslySeen.iterator().next();
+            if (!"OTHER".equals(inferred)) {
+                diagnostics[0]++;
+                return inferred;
+            }
+        }
+        if (reported == null) {
+            diagnostics[1]++;
+            return "OTHER";
+        }
+        if (previouslySeen != null && !previouslySeen.contains(reported)
+                && !previouslySeen.isEmpty()) {
+            // Similar names and different declared kinds are not sufficient
+            // grounds for asserting that two real-world entities are identical.
+            diagnostics[2]++;
+        }
+        return reported;
+    }
+
+    /**
+     * Classification predicate semantics already identify a type/class endpoint.
+     * Correct inconsistent LLM kind labels without fabricating an INSTANCE_OF or
+     * SUBCLASS_OF relation. Do not recast explicit individuals of the same name:
+     * that could silently merge distinct physical devices with their model types.
+     */
+    private static ClassificationReconciliation normalizeClassificationKinds(
+            List<SourceSemanticGraphBuilder.Mention> mentions,
+            List<SourceSemanticGraphBuilder.Claim> claims) {
+        Set<String> classNames = new HashSet<>();
+        Set<String> individualRoles = new HashSet<>();
+        for (SourceSemanticGraphBuilder.Claim claim : claims) {
+            if ("INSTANCE_OF".equals(claim.predicate())) {
+                classNames.add(SourceSemanticGraphBuilder.normalizeName(claim.object()));
+                individualRoles.add(SourceSemanticGraphBuilder.normalizeName(claim.subject()));
+            } else if ("SUBCLASS_OF".equals(claim.predicate())) {
+                classNames.add(SourceSemanticGraphBuilder.normalizeName(claim.subject()));
+                classNames.add(SourceSemanticGraphBuilder.normalizeName(claim.object()));
+            } else {
+                // If a named entity also participates in a normal factual
+                // relationship, do not assume the CLASS is that same individual.
+                individualRoles.add(SourceSemanticGraphBuilder.normalizeName(claim.subject()));
+                individualRoles.add(SourceSemanticGraphBuilder.normalizeName(claim.object()));
+            }
+        }
+        int corrected = 0;
+        List<SourceSemanticGraphBuilder.Mention> updatedMentions = new ArrayList<>(mentions.size());
+        for (SourceSemanticGraphBuilder.Mention mention : mentions) {
+            String name = SourceSemanticGraphBuilder.normalizeName(mention.name());
+            // A class-only name can be reconciled even if the model called it
+            // SYSTEM or CONCEPT in entities[]. If it also played an individual
+            // role, leave the two interpretations separate for human review.
+            boolean promote = classNames.contains(name) && !individualRoles.contains(name)
+                && !"CLASS".equals(mention.kind());
+            if (promote) {
+                corrected++;
+                updatedMentions.add(new SourceSemanticGraphBuilder.Mention(mention.name(), "CLASS",
+                    mention.passageId(), mention.quote(), mention.offsetWithinPassage(), mention.quoteParts()));
+            } else {
+                updatedMentions.add(mention);
+            }
+        }
+        List<SourceSemanticGraphBuilder.Claim> updatedClaims = new ArrayList<>(claims.size());
+        for (SourceSemanticGraphBuilder.Claim claim : claims) {
+            String subjectKind = "SUBCLASS_OF".equals(claim.predicate()) ? "CLASS" : claim.subjectKind();
+            String objectKind = ("INSTANCE_OF".equals(claim.predicate())
+                || "SUBCLASS_OF".equals(claim.predicate())) ? "CLASS" : claim.objectKind();
+            if (!subjectKind.equals(claim.subjectKind())) corrected++;
+            if (!objectKind.equals(claim.objectKind())) corrected++;
+            if (subjectKind.equals(claim.subjectKind()) && objectKind.equals(claim.objectKind())) {
+                updatedClaims.add(claim);
+            } else {
+                updatedClaims.add(new SourceSemanticGraphBuilder.Claim(claim.subject(), subjectKind,
+                    claim.predicate(), claim.object(), objectKind, claim.passageId(), claim.quote(),
+                    claim.offsetWithinPassage(), claim.quoteParts(), claim.extractionStage()));
+            }
+        }
+        return new ClassificationReconciliation(List.copyOf(updatedMentions),
+            List.copyOf(updatedClaims), corrected);
+    }
+
+    /**
+     * A model sometimes emits OTHER first and supplies a precise kind later.
+     * Upgrade only exact-name OTHER references when every non-OTHER reference
+     * agrees on one kind. Different explicit kinds are never silently merged.
+     */
+    private static KindReconciliation reconcileOtherKinds(
+            List<SourceSemanticGraphBuilder.Mention> mentions,
+            List<SourceSemanticGraphBuilder.Claim> claims) {
+        Map<String, Set<String>> specificKinds = new LinkedHashMap<>();
+        for (SourceSemanticGraphBuilder.Mention mention : mentions) {
+            if (!"OTHER".equals(mention.kind())) {
+                specificKinds.computeIfAbsent(SourceSemanticGraphBuilder.normalizeName(mention.name()),
+                    ignored -> new HashSet<>()).add(mention.kind());
+            }
+        }
+        for (SourceSemanticGraphBuilder.Claim claim : claims) {
+            if (!"OTHER".equals(claim.subjectKind())) {
+                specificKinds.computeIfAbsent(SourceSemanticGraphBuilder.normalizeName(claim.subject()),
+                    ignored -> new HashSet<>()).add(claim.subjectKind());
+            }
+            if (!"OTHER".equals(claim.objectKind())) {
+                specificKinds.computeIfAbsent(SourceSemanticGraphBuilder.normalizeName(claim.object()),
+                    ignored -> new HashSet<>()).add(claim.objectKind());
+            }
+        }
+        Map<String, String> upgrades = new LinkedHashMap<>();
+        for (var entry : specificKinds.entrySet()) {
+            if (entry.getValue().size() == 1) {
+                upgrades.put(entry.getKey(), entry.getValue().iterator().next());
+            }
+        }
+        List<SourceSemanticGraphBuilder.Mention> newMentions = new ArrayList<>(mentions.size());
+        List<SourceSemanticGraphBuilder.Claim> newClaims = new ArrayList<>(claims.size());
+        Set<String> upgradedNames = new HashSet<>();
+        for (SourceSemanticGraphBuilder.Mention mention : mentions) {
+            String kind = upgradedKind(mention.name(), mention.kind(), upgrades, upgradedNames);
+            newMentions.add("OTHER".equals(mention.kind()) && !"OTHER".equals(kind)
+                ? new SourceSemanticGraphBuilder.Mention(mention.name(), kind, mention.passageId(),
+                    mention.quote(), mention.offsetWithinPassage(), mention.quoteParts())
+                : mention);
+        }
+        for (SourceSemanticGraphBuilder.Claim claim : claims) {
+            String subjectKind = upgradedKind(claim.subject(), claim.subjectKind(), upgrades, upgradedNames);
+            String objectKind = upgradedKind(claim.object(), claim.objectKind(), upgrades, upgradedNames);
+            if (!subjectKind.equals(claim.subjectKind()) || !objectKind.equals(claim.objectKind())) {
+                newClaims.add(new SourceSemanticGraphBuilder.Claim(claim.subject(), subjectKind,
+                    claim.predicate(), claim.object(), objectKind, claim.passageId(),
+                    claim.quote(), claim.offsetWithinPassage(), claim.quoteParts(), claim.extractionStage()));
+            } else {
+                newClaims.add(claim);
+            }
+        }
+        return new KindReconciliation(List.copyOf(newMentions), List.copyOf(newClaims),
+            upgradedNames.size());
+    }
+
+    private static String upgradedKind(String name, String kind, Map<String, String> upgrades,
+            Set<String> upgradedNames) {
+        if (!"OTHER".equals(kind)) return kind;
+        String normalizedName = SourceSemanticGraphBuilder.normalizeName(name);
+        String candidate = upgrades.get(normalizedName);
+        if (candidate == null) return kind;
+        upgradedNames.add(normalizedName);
+        return candidate;
+    }
+
+    /** Use the known request window; never search source text to accept a quotation. */
+    private static Window reportedWindow(List<Window> windows, String reportedId) {
+        if (reportedId != null) {
+            for (Window window : windows) {
+                if (window.windowId().equals(reportedId)) return window;
+            }
+        }
+        return windows.get(0);
     }
 
     private static void reject(Map<String, Integer> reasons, String reason) {
@@ -816,6 +1226,11 @@ public final class SourceSemanticExtractionEngine {
      */
     private static AnchorResult anchor(List<Window> windows,
             String windowId, String passageId, String quote) {
+        return anchor(windows, windowId, passageId, null, quote);
+    }
+
+    private static AnchorResult anchor(List<Window> windows,
+            String windowId, String passageId, String blockId, String quote) {
         if (quote == null || quote.isBlank() || quote.length() > 1200) {
             return AnchorResult.rejected("invalid or oversized quote");
         }
@@ -832,8 +1247,13 @@ public final class SourceSemanticExtractionEngine {
                 .anyMatch(segment -> passageId.equals(segment.passageId())))) {
             return AnchorResult.rejected("passageId outside declared window");
         }
+        if (blockId != null && eligible.stream().noneMatch(window -> window.blocks().stream()
+                .anyMatch(block -> block.blockId().equals(blockId)
+                    && (passageId == null || block.passageId().equals(passageId))))) {
+            return AnchorResult.rejected("unknown blockId or block outside source locator");
+        }
         Map<List<SourceSemanticGraphBuilder.QuotePart>, AnchorMatch> found =
-            collectMatches(eligible, passageId, quote, null);
+            collectMatches(eligible, passageId, blockId, quote, null);
         boolean recovered = false;
         if (found.isEmpty()) {
             // Require at least two lexical tokens: a one-word match cannot be
@@ -847,7 +1267,7 @@ public final class SourceSemanticExtractionEngine {
                 }
                 Pattern whitespaceVariant = Pattern.compile(pattern.toString(),
                     Pattern.UNICODE_CHARACTER_CLASS);
-                found = collectMatches(eligible, passageId, null, whitespaceVariant);
+                found = collectMatches(eligible, passageId, blockId, null, whitespaceVariant);
                 recovered = !found.isEmpty();
             }
         }
@@ -861,21 +1281,22 @@ public final class SourceSemanticExtractionEngine {
     }
 
     private static Map<List<SourceSemanticGraphBuilder.QuotePart>, AnchorMatch> collectMatches(
-            List<Window> windows, String passageId, String exact, Pattern whitespaceVariant) {
+            List<Window> windows, String passageId, String blockId,
+            String exact, Pattern whitespaceVariant) {
         Map<List<SourceSemanticGraphBuilder.QuotePart>, AnchorMatch> matches = new LinkedHashMap<>();
         for (Window window : windows) {
             if (exact != null) {
                 int from = 0;
                 int at;
                 while ((at = window.text().indexOf(exact, from)) >= 0) {
-                    addCandidate(matches, window, passageId, at, at + exact.length());
+                    addCandidate(matches, window, passageId, blockId, at, at + exact.length());
                     from = at + 1; // include overlapping occurrences
                 }
             } else {
                 Matcher matcher = whitespaceVariant.matcher(window.text());
                 int from = 0;
                 while (from < window.text().length() && matcher.find(from)) {
-                    addCandidate(matches, window, passageId, matcher.start(), matcher.end());
+                    addCandidate(matches, window, passageId, blockId, matcher.start(), matcher.end());
                     from = matcher.start() + 1;
                 }
             }
@@ -886,7 +1307,10 @@ public final class SourceSemanticExtractionEngine {
     /** An evidence match must map to contiguous, unchanged original passage slices. */
     private static void addCandidate(
             Map<List<SourceSemanticGraphBuilder.QuotePart>, AnchorMatch> matches,
-            Window window, String passageId, int start, int end) {
+            Window window, String passageId, String blockId, int start, int end) {
+        if (blockId != null && window.blocks().stream().noneMatch(block ->
+                blockId.equals(block.blockId()) && block.startInWindow() <= start
+                    && block.endInWindow() >= end)) return;
         String literal = window.text().substring(start, end);
         if (literal.length() > 1200) return;
         List<SourceSemanticGraphBuilder.QuotePart> parts = new ArrayList<>();
@@ -896,9 +1320,17 @@ public final class SourceSemanticExtractionEngine {
             int finish = Math.min(end, segment.endInWindow());
             if (begin >= finish) continue;
             if (begin != covered) return; // no fabricated gaps between passages
+            String locatedBlock = null;
+            for (SourceBlock block : window.blocks()) {
+                if (segment.passageId().equals(block.passageId())
+                        && block.startInWindow() <= begin && block.endInWindow() >= finish) {
+                    locatedBlock = block.blockId();
+                    break;
+                }
+            }
             parts.add(new SourceSemanticGraphBuilder.QuotePart(segment.passageId(),
                 window.text().substring(begin, finish),
-                segment.offsetWithinPassage() + begin - segment.startInWindow()));
+                segment.offsetWithinPassage() + begin - segment.startInWindow(), locatedBlock));
             covered = finish;
         }
         if (covered != end || parts.isEmpty()) return;

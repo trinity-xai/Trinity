@@ -2487,8 +2487,8 @@ public class HyperdrivePane extends LitPathPane {
                 String summary = "Knowledge extraction diagnostic validated " + outcome.windowId()
                     + ": " + outcome.acceptedEntities() + " entities, "
                     + outcome.acceptedRelations() + " relationships, "
-                    + outcome.rejectedRecords() + " rejected records, "
-                    + outcome.whitespaceRecovered() + " whitespace-only evidence matches recovered. No graph published.";
+                    + outcome.rejectedRecords() + " rejected model records. "
+                    + "Quotations are not text-matched. No graph published.";
                 if (outcome.acceptedRelations() == 0) notifyTerminalWarning(summary, scene);
                 else notifyTerminalSuccess(summary, scene);
                 return;
@@ -2500,8 +2500,8 @@ public class HyperdrivePane extends LitPathPane {
             scene.getRoot().fireEvent(new GraphEvent(GraphEvent.NEW_GRAPHDIRECTED_COLLECTION, graph));
             scene.getRoot().fireEvent(new ApplicationEvent(ApplicationEvent.OPEN_CONTEXT_GRAPH));
             notifyTerminalSuccess("Extracted knowledge graph: " + graph.getNodes().size()
-                + " entities, " + graph.getEdges().size() + " source-supported claims, "
-                + graph.getEvidenceRecords().size() + " quoted evidence spans; "
+                + " entities, " + graph.getEdges().size() + " LLM-extracted claims, "
+                + graph.getEvidenceRecords().size() + " reported evidence records; "
                 + result.rejectedRecords() + " rejected model records. "
                 + "Claims are UNREVIEWED. Select an edge and Inspect Claim Evidence.", scene);
         });

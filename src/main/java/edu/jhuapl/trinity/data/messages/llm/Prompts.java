@@ -1,5 +1,6 @@
 package edu.jhuapl.trinity.data.messages.llm;
 
+import edu.jhuapl.trinity.data.graph.semantics.GraphSemanticCatalog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -157,7 +158,8 @@ public enum Prompts {
                 || !template.contains("$SOURCE_WINDOWS_JSON")) {
             throw new IllegalArgumentException("Linking prompt is missing required placeholders");
         }
-        return template.replace("$MAX_RELATIONS", Integer.toString(maxRelations))
+        return withCanonicalPredicates(template)
+            .replace("$MAX_RELATIONS", Integer.toString(maxRelations))
             .replace("$ENTITY_CATALOG_JSON", java.util.Objects.requireNonNull(entityCatalogJson))
             .replace("$EXISTING_CLAIMS_JSON", java.util.Objects.requireNonNull(existingClaimsJson))
             .replace("$SOURCE_WINDOWS_JSON", java.util.Objects.requireNonNull(sourceWindowsJson));
@@ -175,11 +177,25 @@ public enum Prompts {
         }
         // Apply metadata placeholders first; insert source JSON LAST so text
         // inside the imported document is never interpreted as a variable.
-        return template.replace("$MAX_ENTITIES", Integer.toString(maxEntities))
+        return withCanonicalPredicates(template)
+            .replace("$MAX_ENTITIES", Integer.toString(maxEntities))
             .replace("$MAX_RELATIONS", Integer.toString(maxRelations))
             .replace("$ENTITY_KINDS", "PERSON, ORGANIZATION, SYSTEM, PLACE, "
                 + "CONCEPT, EVENT, CLASS, TECHNIQUE, OTHER")
             .replace("$SOURCE_WINDOWS_JSON", sourceWindowsJson);
+    }
+
+
+    /**
+     * Provide the fixed catalog even if an older editable services prompt lacks
+     * the new placeholder. Source JSON is always inserted after this expansion.
+     * The extraction parser independently rejects disallowed predicate strings.
+     */
+    private static String withCanonicalPredicates(String template) {
+        String catalog = GraphSemanticCatalog.extractionCatalogInstructions();
+        return template.contains("$PREDICATE_CATALOG")
+            ? template.replace("$PREDICATE_CATALOG", catalog)
+            : catalog + System.lineSeparator() + template;
     }
 
     public static String insertAutochooseChoices(String captionPrompt, List<String> choices) {

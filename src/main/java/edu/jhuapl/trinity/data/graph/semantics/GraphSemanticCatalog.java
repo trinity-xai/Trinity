@@ -16,17 +16,72 @@ import java.util.Map;
 public final class GraphSemanticCatalog {
     private final Map<String, GraphPredicateDefinition> definitions = new LinkedHashMap<>();
 
+    /** Approved source-extraction ontology. Not an allowlist for legacy/imported graphs. */
+    public static final String EXTRACTION_CATALOG_VERSION = "TRINITY_SEMANTIC_PREDICATES_V2";
+    private static final List<String> EXTRACTION_IDS = List.of(
+        "SUBCLASS_OF", "INSTANCE_OF", "PART_OF", "LOCATED_IN",
+        "USES", "OPERATED_BY", "PARTICIPATES_IN", "CONNECTED_TO",
+        "DEPENDS_ON", "PRODUCES", "AFFECTS", "CAUSES");
+    private static final Map<String, String> EXTRACTION_MEANINGS = Map.ofEntries(
+        Map.entry("SUBCLASS_OF", "class -> broader superclass; specialization"),
+        Map.entry("INSTANCE_OF", "individual instance -> class/type"),
+        Map.entry("PART_OF", "component/constituent/member -> whole, system, network, group, or organization"),
+        Map.entry("CONNECTED_TO", "network node or network -> physically/logically connected node or network; symmetric"),
+        Map.entry("USES", "user/actor/system -> used resource or capability"),
+        Map.entry("LOCATED_IN", "located entity -> physical, geographic, or logical location/environment"),
+        Map.entry("OPERATED_BY", "operated system/process/asset -> operator"),
+        Map.entry("PARTICIPATES_IN", "participant -> event or activity"),
+        Map.entry("DEPENDS_ON", "dependent entity -> necessary dependency"),
+        Map.entry("PRODUCES", "producer/activity -> output or result"),
+        Map.entry("AFFECTS", "influencing entity/event -> affected entity/event"),
+        Map.entry("CAUSES", "explicit cause -> effect/outcome"));
+
+    /** Ordered canonical source predicate IDs, never extended from model responses. */
+    public static List<String> extractionPredicateIds() { return EXTRACTION_IDS; }
+
+    /** Only case and surrounding whitespace are normalized; meaning and direction are not guessed. */
+    public static String canonicalExtractedPredicate(String candidate) {
+        if (candidate == null) return null;
+        String normalized = candidate.strip().toUpperCase(Locale.ROOT);
+        return EXTRACTION_IDS.contains(normalized) ? normalized : null;
+    }
+
+    public static String extractionCatalogInstructions() {
+        StringBuilder text = new StringBuilder("Canonical source predicates ("
+            + EXTRACTION_CATALOG_VERSION + "; subject -> object):\n");
+        for (String id : EXTRACTION_IDS) {
+            text.append("- ").append(id).append(": ").append(EXTRACTION_MEANINGS.get(id)).append('\n');
+        }
+        text.append("PART_OF includes explicit composition or group/network membership. "
+            + "LOCATED_IN describes physical/geographic/logical placement, not automatic membership. "
+            + "CONNECTED_TO describes an explicit physical or logical link between devices or networks; "
+            + "it is symmetric, not hierarchical. Do not infer connections from shared network membership "
+            + "or location. Do not invent predicates or substitute vaguely similar predicates. "
+            + "Reverse endpoints for inverse wording only when meaning is explicit.\n");
+        return text.toString();
+    }
+
     public GraphSemanticCatalog() {
-        builtin("SUBCLASS_OF", GraphPredicateFamily.TAXONOMY, "subclass", "superclass", true, true, true);
-        builtin("INSTANCE_OF", GraphPredicateFamily.CLASSIFICATION, "instance", "class", false, false, false);
-        // IS_A is intentionally not an alias: a legacy IS_A label does not say
-        // whether its subject is an instance or a narrower class.
+        builtin("SUBCLASS_OF", GraphPredicateFamily.STRUCTURAL, "subclass", "superclass", true, true, true);
+        builtin("INSTANCE_OF", GraphPredicateFamily.STRUCTURAL, "instance", "class", true, false, false);
+        builtin("PART_OF", GraphPredicateFamily.STRUCTURAL, "component or member", "whole or group", true, false, false);
+        // Structural family means green edge styling; LOCATED_IN does not establish hierarchy levels.
+        builtin("LOCATED_IN", GraphPredicateFamily.STRUCTURAL, "located entity", "physical or logical location", false, false, false);
+        builtin("USES", GraphPredicateFamily.FUNCTIONAL_CONTEXTUAL, "user", "resource", false, false, false);
+        builtin("OPERATED_BY", GraphPredicateFamily.FUNCTIONAL_CONTEXTUAL, "operated entity", "operator", false, false, false);
+        builtin("PARTICIPATES_IN", GraphPredicateFamily.FUNCTIONAL_CONTEXTUAL, "participant", "event", false, false, false);
+        GraphPredicateDefinition connected = builtin("CONNECTED_TO", GraphPredicateFamily.FUNCTIONAL_CONTEXTUAL,
+            "connected endpoint", "connected endpoint", false, false, false);
+        connected.setSymmetric(true);
+        builtin("DEPENDS_ON", GraphPredicateFamily.DEPENDENCIES_OUTCOMES, "dependent", "dependency", false, false, false);
+        builtin("PRODUCES", GraphPredicateFamily.DEPENDENCIES_OUTCOMES, "producer", "output", false, false, false);
+        builtin("AFFECTS", GraphPredicateFamily.DEPENDENCIES_OUTCOMES, "influence", "affected", false, false, false);
+        builtin("CAUSES", GraphPredicateFamily.DEPENDENCIES_OUTCOMES, "cause", "effect", false, false, false);
+        // Older/system relationships are readable but never source-extraction choices.
         builtin("IS_A", GraphPredicateFamily.CLASSIFICATION, "subject", "classification", false, false, false);
-        builtin("PART_OF", GraphPredicateFamily.PART_WHOLE, "part", "whole", true, false, false);
         GraphPredicateDefinition contains = builtin("CONTAINS", GraphPredicateFamily.SOURCE_STRUCTURE,
             "container", "contained", true, true, false);
         contains.setHierarchyOrientation(GraphHierarchyOrientation.SUBJECT_IS_PARENT);
-        builtin("MEMBER_OF", GraphPredicateFamily.MEMBERSHIP, "member", "group", true, false, false);
         builtin("MENTIONED_IN", GraphPredicateFamily.SOURCE_REFERENCE, "mention", "source", false, false, false);
         builtin("DERIVED_FROM", GraphPredicateFamily.PROVENANCE, "derived", "source", false, false, false);
         GraphPredicateDefinition umap = builtin("UMAP_FUZZY_ASSOCIATION",
@@ -74,7 +129,15 @@ public final class GraphSemanticCatalog {
         GraphSemanticCatalog catalog = new GraphSemanticCatalog();
         if (graph != null && graph.getPredicateDefinitions() != null) {
             for (GraphPredicateDefinition definition : graph.getPredicateDefinitions()) {
-                catalog.register(definition);
+                // Historical extraction could register a DOMAIN_ASSERTION with a
+                // name later standardized in v1. Preserve its explicit historical
+                // definition when reading that graph; never rewrite its evidence.
+                if (definition != null && EXTRACTION_IDS.contains(definition.getPredicateId())
+                        && definition.getFamily() == GraphPredicateFamily.DOMAIN_ASSERTION) {
+                    catalog.definitions.put(definition.getPredicateId(), definition);
+                } else {
+                    catalog.register(definition);
+                }
             }
         }
         return catalog;

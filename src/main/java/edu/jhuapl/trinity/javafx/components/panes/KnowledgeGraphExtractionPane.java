@@ -7,6 +7,7 @@ import edu.jhuapl.trinity.data.graph.construction.source.KnowledgeGraphExtractio
 import edu.jhuapl.trinity.data.graph.construction.source.SourceDocumentSnapshot;
 import edu.jhuapl.trinity.data.graph.construction.source.SourceSemanticExtractionEngine;
 import edu.jhuapl.trinity.data.graph.semantics.GraphPredicateDefinition;
+import edu.jhuapl.trinity.data.graph.semantics.GraphPredicateFamily;
 import edu.jhuapl.trinity.data.graph.semantics.GraphSemanticCatalog;
 import javafx.concurrent.Task;
 import javafx.geometry.Insets;
@@ -69,8 +70,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
     private final Button openGraph = new Button("Open in Context Graph 3D");
     private final TabPane tabs = new TabPane();
     private final Tab configureTab = new Tab("Configure");
-    private final Tab progressTab = new Tab("Progress");
-    private final Tab resultsTab = new Tab("Results");
+    private final Tab progressResultsTab = new Tab("Progress & Results");
     private final Consumer<RunRequest> runAction;
     private final Runnable cancelAction;
     private final Runnable openGraphAction;
@@ -178,25 +178,28 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         configScroll.setFitToHeight(true);
         configureTab.setContent(configScroll);
 
-        VBox progressContent = new VBox(15, new Label("Knowledge extraction status"),
-            activityLabel, progressBar, acceptedLabel, cancel);
-        progressContent.setPadding(new Insets(15));
         progressBar.setMaxWidth(Double.MAX_VALUE);
         cancel.setDisable(true);
         cancel.setOnAction(e -> cancelAction.run());
-        progressTab.setContent(progressContent);
-
         resultSummary.setEditable(false);
         resultSummary.setWrapText(true);
+        resultSummary.setMinHeight(260);
+        resultSummary.setPrefRowCount(19);
         resultSummary.setText("No extraction has been run in this workspace.");
-        VBox resultsContent = new VBox(10, resultSummary, openGraph);
-        resultsContent.setPadding(new Insets(12));
-        VBox.setVgrow(resultSummary, Priority.ALWAYS);
         openGraph.setDisable(true);
         openGraph.setOnAction(e -> openGraphAction.run());
-        resultsTab.setContent(resultsContent);
 
-        tabs.getTabs().addAll(configureTab, progressTab, resultsTab);
+        VBox progressResultsContent = new VBox(12,
+            new Label("Knowledge extraction status"), activityLabel, progressBar,
+            acceptedLabel, cancel, new Label("Results and diagnostics"), resultSummary, openGraph);
+        progressResultsContent.setPadding(new Insets(12));
+        VBox.setVgrow(resultSummary, Priority.ALWAYS);
+        ScrollPane progressResultsScroll = new ScrollPane(progressResultsContent);
+        progressResultsScroll.setFitToWidth(true);
+        progressResultsScroll.setFitToHeight(true);
+        progressResultsTab.setContent(progressResultsScroll);
+
+        tabs.getTabs().addAll(configureTab, progressResultsTab);
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
         ((BorderPane) contentPane).setCenter(tabs);
         applyConfig(initial);
@@ -304,7 +307,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         activityLabel.textProperty().bind(task.messageProperty());
         acceptedLabel.setText("0 entities / 0 claims / 0 rejected; 0 / " + planned + " requests");
         resultSummary.setText("Extraction in progress. The configured source and model are frozen for this run.");
-        tabs.getSelectionModel().select(progressTab);
+        tabs.getSelectionModel().select(progressResultsTab);
     }
 
     public void updateCounts(SourceSemanticExtractionEngine.WindowProgress counts) {
@@ -320,7 +323,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         activityLabel.textProperty().unbind();
         cancel.setDisable(true);
         refreshPlan();
-        tabs.getSelectionModel().select(resultsTab);
+        tabs.getSelectionModel().select(progressResultsTab);
     }
 
     public void diagnosticComplete(SourceSemanticExtractionEngine.Diagnostic result) {
@@ -331,8 +334,12 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
             + "Source characters: " + result.sourceCharacters() + "\n"
             + "Accepted entities: " + result.acceptedEntities() + "\n"
             + "Accepted relationships: " + result.acceptedRelations() + "\n"
+            + "Relationship endpoint entities recovered: " + result.endpointEntitiesRecovered() + "\n"
+            + "Entity/endpoint kinds inferred: " + result.endpointKindsInferred() + "\n"
+            + "Unresolved kinds retained as OTHER: " + result.endpointKindsUnresolved() + "\n"
+            + "Conflicting explicit kinds (not merged): " + result.endpointKindConflicts() + "\n"
             + "Rejected records: " + result.rejectedRecords() + "\n"
-            + "Whitespace-only evidence matches recovered: " + result.whitespaceRecovered() + "\n\n"
+            + "Quotations are LLM-reported; no text-match validation is required.\n\n"
             + formatRejectionReasons(result.rejectionReasons()));
     }
 
@@ -374,6 +381,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
             kinds.merge(node.getNodeKind() == null ? "OTHER" : node.getNodeKind(), 1, Integer::sum);
         }
         Map<String, Integer> predicates = new HashMap<>();
+        Map<GraphPredicateFamily, Integer> families = new HashMap<>();
         GraphSemanticCatalog catalog = GraphSemanticCatalog.forGraph(graph);
         int hierarchical = 0;
         int classifications = 0;
@@ -388,6 +396,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
             String predicate = resolved.predicateId() == null ? "UNKNOWN" : resolved.predicateId();
             predicates.merge(predicate, 1, Integer::sum);
             GraphPredicateDefinition definition = resolved.definition();
+            if (definition != null) families.merge(definition.getFamily(), 1, Integer::sum);
             if (definition != null && Boolean.TRUE.equals(definition.getHierarchy())) hierarchical++;
             if ("INSTANCE_OF".equals(predicate)) classifications++;
         }
@@ -415,18 +424,38 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
             .append("Document-wide relationship candidates: ").append(result.documentLinkClaims()).append('\n')
             .append("Document-wide hierarchy candidates: ").append(result.documentHierarchyClaims()).append('\n')
             .append("Catalog entities omitted from linking prompts: ").append(result.contextNamesOmitted()).append('\n')
+            .append("New document-wide entity identities: ").append(result.newDocumentLinkEntities()).append('\n')
+            .append("Relationship endpoint entities recovered: ").append(result.endpointEntitiesRecovered()).append('\n')
+            .append("Entity/endpoint kinds inferred: ").append(result.endpointKindsInferred()).append('\n')
+            .append("Unresolved kinds initially retained as OTHER: ").append(result.endpointKindsUnresolved()).append('\n')
+            .append("Unresolved kinds upgraded on later evidence: ").append(result.endpointKindsUpgraded()).append('\n')
+            .append("Conflicting explicit kinds (not merged): ").append(result.endpointKindConflicts()).append('\n')
+            .append("Classification endpoint kinds normalized: ")
+            .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("classificationEndpointKindsNormalized", 0)).append('\n')
+            .append("Identity names with conflicting kinds (review): ")
+            .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("identityNamesWithConflictingKinds", 0)).append('\n')
+            .append("Identities consolidated from formatting variants: ")
+            .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("identityFormattingVariantGroups", 0)).append('\n')
             .append("Entities: ").append(graph.getNodes().size()).append('\n')
-            .append("Source-supported claims: ").append(graph.getEdges().size()).append('\n')
-            .append("Evidence spans: ").append(graph.getEvidenceRecords() == null ? 0 : graph.getEvidenceRecords().size()).append('\n')
-            .append("Rejected model records: ").append(result.rejectedRecords()).append('\n')
-            .append("Whitespace-only evidence matches recovered: ")
-                .append(result.whitespaceRecovered()).append('\n')
+            .append("LLM-extracted claims (UNREVIEWED): ").append(graph.getEdges().size()).append('\n')
+            .append("Reported evidence records: ").append(graph.getEvidenceRecords() == null ? 0 : graph.getEvidenceRecords().size()).append('\n')
+            .append("Rejected model records (contract/identity validation): ").append(result.rejectedRecords()).append('\n')
             .append("Connected components (undirected): ").append(components).append('\n')
             .append("Largest component: ").append(largest).append(" entities\n")
             .append("Isolated entities: ").append(isolated).append('\n')
             .append("Hierarchical predicate edges: ").append(hierarchical).append('\n')
-            .append("INSTANCE_OF classifications: ").append(classifications).append(" (not indexed as hierarchy)\n\n")
-            .append("Predicates\n");
+            .append("INSTANCE_OF classifications: ").append(classifications)
+            .append(" (indexed in classification scope)\n")
+            .append("Canonical catalog: ").append(GraphSemanticCatalog.EXTRACTION_CATALOG_VERSION)
+            .append("\n\n")
+            .append("Predicate families (RGB)\n")
+            .append("  Structural (green): ").append(families.getOrDefault(GraphPredicateFamily.STRUCTURAL, 0)).append('\n')
+            .append("  Functional & Contextual (blue): ").append(families.getOrDefault(GraphPredicateFamily.FUNCTIONAL_CONTEXTUAL, 0)).append('\n')
+            .append("  Dependencies & Outcomes (red): ").append(families.getOrDefault(GraphPredicateFamily.DEPENDENCIES_OUTCOMES, 0)).append('\n')
+            .append("\nPredicates\n");
         predicates.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
             .forEach(entry -> summary.append("  ").append(entry.getKey()).append(": ")
                 .append(entry.getValue()).append('\n'));
@@ -436,7 +465,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         kinds.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
             .forEach(entry -> summary.append("  ").append(entry.getKey()).append(": ")
                 .append(entry.getValue()).append('\n'));
-        summary.append("\nAll extracted claims remain UNREVIEWED. Evidence spans are exact source slices.");
+        summary.append("\nAll extracted claims remain UNREVIEWED. Quotations are LLM-reported, not verified source spans.");
         return summary.toString();
     }
 }

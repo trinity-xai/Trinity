@@ -78,8 +78,8 @@ final class ContextGraphEvidenceInspector {
         window.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
         Label heading = new Label("Select a relationship to inspect its source evidence");
         heading.setWrapText(true);
-        Label status = new Label("A matched quote establishes source location, not factual truth. "
-            + "Model-extracted claims are UNREVIEWED.");
+        Label status = new Label("Model-reported quotations are not independently text-matched. "
+            + "Extracted claims remain UNREVIEWED.");
         status.setWrapText(true);
         ListView<GraphEdge> relations = new ListView<>();
         relations.setPrefHeight(135);
@@ -177,7 +177,7 @@ final class ContextGraphEvidenceInspector {
             GraphEvidence evidence = records.get(id);
             if (evidence == null) continue;
             count++;
-            out.append("\nSupporting passage ").append(count);
+            out.append("\nReported quotation ").append(count);
             if (evidence.getPageNumber() != null) out.append(" | PDF page ").append(evidence.getPageNumber());
             if (evidence.getStartOffset() != null) {
                 out.append(" | extracted-text span ").append(evidence.getStartOffset())
@@ -186,7 +186,8 @@ final class ContextGraphEvidenceInspector {
             if (evidence.getReviewStatus() != null) {
                 out.append(" | ").append(evidence.getReviewStatus());
             }
-            out.append("\n\"").append(evidence.getQuote()).append("\"\n");
+            out.append("\n\"").append(evidence.getQuote() == null || evidence.getQuote().isBlank()
+                ? "[No quotation returned]" : evidence.getQuote()).append("\"\n");
         }
         if (count == 0) out.append("Referenced evidence records were not found.\n");
     }

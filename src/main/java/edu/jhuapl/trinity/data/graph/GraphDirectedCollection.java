@@ -53,10 +53,14 @@ public class GraphDirectedCollection {
     }
 
     public static boolean isGraphDirectedCollection(String messageBody) {
-        return messageBody.contains("messageType")
+        // Jackson serializes getType()/setType() under the JSON field "type".
+        // Older imported graph files may instead use "messageType". Recognize
+        // both so files written by GraphDirectedCollectionFile can be reloaded.
+        return messageBody != null
+            && (messageBody.contains("\"type\"") || messageBody.contains("\"messageType\""))
             && messageBody.contains(TYPESTRING)
-            && messageBody.contains("nodes")
-            && messageBody.contains("edges");
+            && messageBody.contains("\"nodes\"")
+            && messageBody.contains("\"edges\"");
     }
 
     public Optional<GraphNode> findNodeById(String nodeId) {

@@ -1,6 +1,15 @@
 package edu.jhuapl.trinity.javafx.javafx3d.contextgraph;
 
 import edu.jhuapl.trinity.App;
+import edu.jhuapl.trinity.data.files.GraphDirectedCollectionFile;
+import edu.jhuapl.trinity.javafx.events.CommandTerminalEvent;
+import javafx.concurrent.Task;
+import javafx.stage.FileChooser;
+import java.io.File;
+import java.io.IOException;
+import java.util.Locale;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import edu.jhuapl.trinity.javafx.components.panes.ContextGraphControlsPane;
 import edu.jhuapl.trinity.javafx.components.panes.RadialEntityOverlayPane;
 import edu.jhuapl.trinity.javafx.components.callouts.Callout;
@@ -58,6 +67,7 @@ import javafx.scene.transform.NonInvertibleTransformException;
 
 /** Independent 3D graph viewport. Graph data remains in the shared graph model. */
 public class ContextGraph3DPane extends StackPane {
+    private static final Logger LOG = LoggerFactory.getLogger(ContextGraph3DPane.class);
     private final Group world = new Group();
     // Visual boundary of the computed Poincare chart, not a graph entity.
     private final Sphere poincareBoundary;
@@ -101,6 +111,39 @@ public class ContextGraph3DPane extends StackPane {
     private double dragDistance;
     private String lastHoveredNodeId;
     private GraphEdge lastHoveredEdge;
+
+    private void exportCurrentGraphJson(Scene scene) {
+        GraphDirectedCollection graph = graphController.getCurrentGraph();
+        if (graph == null) return;
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Export Context Graph JSON");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Graph JSON", "*.json"));
+        chooser.setInitialFileName("context-graph.json");
+        File requested = chooser.showSaveDialog(scene.getWindow());
+        if (requested == null) return;
+        File destination = requested.getName().toLowerCase(Locale.ROOT).endsWith(".json")
+            ? requested : new File(requested.getParentFile(), requested.getName() + ".json");
+        // Serialization is disk I/O; keep it off the FX application thread.
+        // The model is exported, not rendered 3D coordinates or scene geometry.
+        Task<Void> exportTask = new Task<>() {
+            @Override protected Void call() throws IOException {
+                GraphDirectedCollectionFile output = new GraphDirectedCollectionFile(destination.getAbsolutePath());
+                output.graphDirectedCollection = graph;
+                output.writeContent();
+                return null;
+            }
+        };
+        exportTask.setOnSucceeded(e -> CommandTerminalEvent.notifyTerminalSuccess(
+            "Graph exported: " + destination.getAbsolutePath(), scene));
+        exportTask.setOnFailed(e -> {
+            LOG.error("Could not export Context Graph JSON to {}", destination, exportTask.getException());
+            CommandTerminalEvent.notifyTerminalError("Graph JSON export failed: "
+                + destination.getName(), scene);
+        });
+        Thread worker = new Thread(exportTask, "trinity-context-graph-export");
+        worker.setDaemon(true);
+        worker.start();
+    }
 
     public ContextGraph3DPane(Scene scene) {
         graphController = new ContextGraphController(scene);
@@ -190,6 +233,8 @@ public class ContextGraph3DPane extends StackPane {
         });
         CheckMenuItem gridVisibleItem = new CheckMenuItem("Show Reference Grid");
         gridVisibleItem.selectedProperty().bindBidirectional(sceneReferences.visibleProperty());
+        MenuItem exportGraphItem = new MenuItem("Export Graph JSON...");
+        exportGraphItem.setOnAction(e -> exportCurrentGraphJson(scene));
         MenuItem clearDataItem = new MenuItem("Clear Data");
         clearDataItem.setOnAction(e -> clearData());
         MenuItem showAllItem = new MenuItem("Show All (Category Filters Retained)");
@@ -239,8 +284,10 @@ public class ContextGraph3DPane extends StackPane {
         diffuseTestItem.setOnAction(e -> graphController.setDiagnosticDiffuseMaterials(diffuseTestItem.isSelected()));
         graphMenu.getItems().addAll(controlsItem, navigatorItem, inspectEvidenceItem,
             analysisTopology, projections, fitItem, focusSelectedItem,
-            focusNeighborhoodItem, showAllItem, gridVisibleItem, clearDataItem, diffuseTestItem);
+            focusNeighborhoodItem, showAllItem, gridVisibleItem, exportGraphItem,
+            clearDataItem, diffuseTestItem);
         graphMenu.setOnShowing(e -> {
+            exportGraphItem.setDisable(graphController.getCurrentGraph() == null);
             inspectEvidenceItem.setDisable(!evidenceInspector.canInspect());
             analysisTopology.setDisable(graphController.getCurrentGraph() == null);
         });

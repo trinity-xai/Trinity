@@ -143,7 +143,8 @@ final class ContextGraphWeightedTopology {
             if (Thread.currentThread().isInterrupted())
                 throw new java.util.concurrent.CancellationException("Topology analysis cancelled");
             GraphPredicateFamily family = link.family();
-            if (family == GraphPredicateFamily.SOURCE_STRUCTURE
+            if (family == GraphPredicateFamily.STRUCTURAL
+                || family == GraphPredicateFamily.SOURCE_STRUCTURE
                 || family == GraphPredicateFamily.TAXONOMY
                 || family == GraphPredicateFamily.PART_WHOLE) structural++;
             else if (family == GraphPredicateFamily.PROVENANCE
