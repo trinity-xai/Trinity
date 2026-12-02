@@ -44,11 +44,15 @@ public final class SourceSemanticGraphBuilder {
     }
 
     public record Mention(String name, String kind, String passageId,
-                          String quote, int offsetWithinPassage, List<QuotePart> quoteParts) {
+                          String quote, int offsetWithinPassage, List<QuotePart> quoteParts, String sourceWindowId) {
         public Mention(String name, String kind, String passageId,
                        String quote, int offsetWithinPassage) {
             this(name, kind, passageId, quote, offsetWithinPassage,
-                List.of(new QuotePart(passageId, quote, offsetWithinPassage)));
+                List.of(new QuotePart(passageId, quote, offsetWithinPassage)), null);
+        }
+        public Mention(String name, String kind, String passageId, String quote,
+                       int offsetWithinPassage, List<QuotePart> quoteParts) {
+            this(name, kind, passageId, quote, offsetWithinPassage, quoteParts, null);
         }
         public Mention { quoteParts = List.copyOf(quoteParts); }
     }
@@ -56,19 +60,36 @@ public final class SourceSemanticGraphBuilder {
     public record Claim(String subject, String subjectKind, String predicate,
                         String object, String objectKind, String passageId,
                         String quote, int offsetWithinPassage, List<QuotePart> quoteParts,
-                        String extractionStage) {
+                        String extractionStage, String sourceWindowId, boolean llmReviewFlagged) {
         public Claim(String subject, String subjectKind, String predicate,
                      String object, String objectKind, String passageId,
                      String quote, int offsetWithinPassage) {
             this(subject, subjectKind, predicate, object, objectKind, passageId,
                 quote, offsetWithinPassage,
-                List.of(new QuotePart(passageId, quote, offsetWithinPassage)), "LOCAL");
+                List.of(new QuotePart(passageId, quote, offsetWithinPassage)), "LOCAL", null, false);
         }
         public Claim(String subject, String subjectKind, String predicate,
                      String object, String objectKind, String passageId,
                      String quote, int offsetWithinPassage, List<QuotePart> quoteParts) {
             this(subject, subjectKind, predicate, object, objectKind, passageId,
-                quote, offsetWithinPassage, quoteParts, "LOCAL");
+                quote, offsetWithinPassage, quoteParts, "LOCAL", null, false);
+        }
+        public Claim(String subject, String subjectKind, String predicate,
+                     String object, String objectKind, String passageId, String quote,
+                     int offsetWithinPassage, List<QuotePart> quoteParts, String extractionStage) {
+            this(subject, subjectKind, predicate, object, objectKind, passageId,
+                quote, offsetWithinPassage, quoteParts, extractionStage, null, false);
+        }
+        public Claim(String subject, String subjectKind, String predicate,
+                     String object, String objectKind, String passageId, String quote,
+                     int offsetWithinPassage, List<QuotePart> quoteParts, String extractionStage,
+                     String sourceWindowId) {
+            this(subject, subjectKind, predicate, object, objectKind, passageId, quote,
+                offsetWithinPassage, quoteParts, extractionStage, sourceWindowId, false);
+        }
+        public Claim withReviewFlag() {
+            return new Claim(subject, subjectKind, predicate, object, objectKind, passageId,
+                quote, offsetWithinPassage, quoteParts, extractionStage, sourceWindowId, true);
         }
         public Claim {
             quoteParts = List.copyOf(quoteParts);
@@ -123,7 +144,8 @@ public final class SourceSemanticGraphBuilder {
         for (var passage : source.passages()) passages.put(passage.passageId(), passage);
         Map<String, GraphNode> nodesByKey = new LinkedHashMap<>();
         Map<String, GraphEvidence> evidenceById = new LinkedHashMap<>();
-        Set<String> assertionIds = new HashSet<>();
+        Map<String, GraphEdge> assertionByKey = new LinkedHashMap<>();
+        int duplicateAssertionsConsolidated = 0;
         long[] nodeNumber = {1L};
         long relationNumber = 1;
 
@@ -136,20 +158,26 @@ public final class SourceSemanticGraphBuilder {
         }
 
         for (Mention mention : mentions) {
-            checkQuoteParts(passages, mention.quote(), mention.quoteParts());
+            checkQuoteParts(passages, mention.quote(), mention.quoteParts(), mention.sourceWindowId());
             GraphNode node = node(source, nodesByKey, nodeNumber,
                 canonicalName(canonicalNames, mention.name(), mention.kind()), mention.kind());
+            if (mention.sourceWindowId() != null) {
+                @SuppressWarnings("unchecked")
+                List<String> windows = (List<String>) node.getProperties().computeIfAbsent(
+                    "sourceWindowIds", ignored -> new ArrayList<String>());
+                if (!windows.contains(mention.sourceWindowId())) windows.add(mention.sourceWindowId());
+            }
             @SuppressWarnings("unchecked")
             List<String> ids = (List<String>) node.getProperties().computeIfAbsent(
                 "mentionEvidenceIds", ignored -> new ArrayList<String>());
             for (QuotePart part : mention.quoteParts()) {
                 GraphEvidence evidence = evidence(source, passages.get(part.passageId()),
-                    part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), runId, evidenceById);
+                    part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), mention.sourceWindowId(), runId, evidenceById);
                 if (!ids.contains(evidence.getEvidenceId())) ids.add(evidence.getEvidenceId());
             }
         }
         for (Claim claim : claims) {
-            checkQuoteParts(passages, claim.quote(), claim.quoteParts());
+            checkQuoteParts(passages, claim.quote(), claim.quoteParts(), claim.sourceWindowId());
             String predicate = GraphSemanticCatalog.canonicalExtractedPredicate(claim.predicate());
             if (predicate == null) {
                 throw new IllegalArgumentException("Predicate is not in the approved source-extraction catalog: "
@@ -165,13 +193,43 @@ public final class SourceSemanticGraphBuilder {
             List<String> evidenceIds = new ArrayList<>(claim.quoteParts().size());
             for (QuotePart part : claim.quoteParts()) {
                 GraphEvidence evidence = evidence(source, passages.get(part.passageId()),
-                    part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), runId, evidenceById);
+                    part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), claim.sourceWindowId(), runId, evidenceById);
                 evidenceIds.add(evidence.getEvidenceId());
             }
+            // Exact SPO duplicates across local, linking and enrichment passes
+            // are ONE assertion, with every independently reported evidence ID.
+            // Canonical symmetric CONNECTED_TO only needs one direction.
+            String left = subject.getEntityID();
+            String right = object.getEntityID();
+            if ("CONNECTED_TO".equals(predicate) && left.compareTo(right) > 0) {
+                String swap = left;
+                left = right;
+                right = swap;
+            }
+            String assertionKey = left + "|" + predicate + "|" + right;
+            GraphEdge prior = assertionByKey.get(assertionKey);
+            if (prior != null) {
+                duplicateAssertionsConsolidated++;
+                var priorSemantics = prior.getRelationship().getSemantics();
+                List<String> merged = new ArrayList<>(priorSemantics.getEvidenceIds());
+                for (String evidenceId : evidenceIds)
+                    if (!merged.contains(evidenceId)) merged.add(evidenceId);
+                priorSemantics.setEvidenceIds(merged);
+                @SuppressWarnings("unchecked")
+                List<String> stages = (List<String>) prior.getRelationship().getProperties()
+                    .computeIfAbsent("supportingExtractionStages", unused -> new ArrayList<String>());
+                if (!stages.contains(claim.extractionStage())) stages.add(claim.extractionStage());
+                if (claim.llmReviewFlagged()) prior.getRelationship().getProperties().put("llmReviewFlagged", true);
+                if (claim.sourceWindowId() != null) {
+                    @SuppressWarnings("unchecked")
+                    List<String> windows = (List<String>) prior.getRelationship().getProperties()
+                        .computeIfAbsent("sourceWindowIds", unused -> new ArrayList<String>());
+                    if (!windows.contains(claim.sourceWindowId())) windows.add(claim.sourceWindowId());
+                }
+                continue;
+            }
             String assertionId = SourceDocumentIdentity.structuralId("semantic-assertion",
-                runId, subject.getEntityID(), predicate, object.getEntityID(),
-                evidenceIds.size() == 1 ? evidenceIds.get(0) : String.join("|", evidenceIds));
-            if (!assertionIds.add(assertionId)) continue; // overlapping windows / duplicate model output
+                runId, left, predicate, right);
             GraphRelationshipSemantics semantics = new GraphRelationshipSemantics();
             semantics.setPredicateId(predicate);
             semantics.setOrigin(GraphAssertionOrigin.SOURCE_ASSERTED); // assertion is attributed to source, not certified true
@@ -187,8 +245,13 @@ public final class SourceSemanticGraphBuilder {
             relation.getLabels().add(predicate); // legacy display/color filters still work
             relation.setSemantics(semantics);
             relation.getProperties().put("reviewStatus", "UNREVIEWED");
+            if (claim.llmReviewFlagged()) relation.getProperties().put("llmReviewFlagged", true);
             relation.getProperties().put("extractionModel", model);
             relation.getProperties().put("extractionStage", claim.extractionStage());
+            relation.getProperties().put("supportingExtractionStages",
+                new ArrayList<>(List.of(claim.extractionStage())));
+            if (claim.sourceWindowId() != null) relation.getProperties().put("sourceWindowIds",
+                new ArrayList<>(List.of(claim.sourceWindowId())));
             if (evidenceIds.size() > 1) {
                 // Multi-slice legacy evidence may retain several exact source locations.
                 relation.getProperties().put("sourceQuote", claim.quote());
@@ -200,11 +263,12 @@ public final class SourceSemanticGraphBuilder {
             edge.setEndID(object.getEntityID());
             edge.setRelationship(relation);
             graph.getEdges().add(edge);
+            assertionByKey.put(assertionKey, edge);
         }
         // Alias provenance is separate from the factual claims it may help reconcile.
         // Only verified aliases have exact original quote coordinates.
         for (SupportedAlias alias : supportedAliases) {
-            checkQuoteParts(passages, alias.quote(), alias.quoteParts());
+            checkQuoteParts(passages, alias.quote(), alias.quoteParts(), null);
             GraphNode node = node(source, nodesByKey, nodeNumber,
                 alias.canonical(), alias.kind());
             @SuppressWarnings("unchecked")
@@ -216,7 +280,7 @@ public final class SourceSemanticGraphBuilder {
                 "identityEvidenceIds", ignored -> new ArrayList<String>());
             for (QuotePart part : alias.quoteParts()) {
                 GraphEvidence item = evidence(source, passages.get(part.passageId()),
-                    part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), runId, evidenceById);
+                    part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), null, runId, evidenceById);
                 if (!aliasEvidenceIds.contains(item.getEvidenceId())) {
                     aliasEvidenceIds.add(item.getEvidenceId());
                 }
@@ -240,6 +304,7 @@ public final class SourceSemanticGraphBuilder {
             }
         }
         params.put("identityNamesWithConflictingKinds", conflictingNameGroups);
+        params.put("duplicateAssertionsConsolidated", duplicateAssertionsConsolidated);
         int formattingVariantGroups = 0;
         for (GraphNode item : nodesByKey.values()) {
             Object observed = item.getProperties().get("observedNames");
@@ -335,13 +400,14 @@ public final class SourceSemanticGraphBuilder {
 
     /** Only legacy exact-offset evidence and strictly source-verified aliases need exact checks. */
     private static void checkQuoteParts(Map<String, SourceDocumentSnapshot.Passage> passages,
-                                        String fullQuote, List<QuotePart> parts) {
+                                        String fullQuote, List<QuotePart> parts, String sourceWindowId) {
         if (parts == null || parts.isEmpty()) {
             throw new IllegalArgumentException("Evidence requires its known source window context");
         }
-        // Ordinary LLM extractions carry reported quotes only. The first passage
-        // identifies the request window, not the location of the quoted words.
+        // A known extraction window is sufficient for an unverified reported quote.
+        // No fabricated passage ID or exact source offsets are assigned.
         if (parts.size() == 1 && parts.get(0).offsetWithinPassage() < 0) {
+            if (parts.get(0).passageId() == null && sourceWindowId != null && !sourceWindowId.isBlank()) return;
             if (!passages.containsKey(parts.get(0).passageId())) {
                 throw new IllegalArgumentException("Unknown original source passage");
             }
@@ -374,9 +440,15 @@ public final class SourceSemanticGraphBuilder {
 
     private static GraphEvidence evidence(SourceDocumentSnapshot source,
             SourceDocumentSnapshot.Passage passage, String quote, int offset, String sourceBlockId,
-            String runId, Map<String, GraphEvidence> byId) {
-        String evidenceId = SourceDocumentIdentity.structuralId("semantic-evidence",
-            passage.passageId(), Integer.toString(offset), quote == null ? "" : quote);
+            String sourceWindowId, String runId, Map<String, GraphEvidence> byId) {
+        String evidenceId = passage == null
+            ? SourceDocumentIdentity.structuralId("semantic-window-evidence", source.documentId(), source.documentRevision(),
+                runId, sourceWindowId, quote == null ? "" : quote)
+            : sourceWindowId == null || offset >= 0
+                ? SourceDocumentIdentity.structuralId("semantic-evidence", passage.passageId(),
+                    Integer.toString(offset), quote == null ? "" : quote)
+                : SourceDocumentIdentity.structuralId("semantic-evidence", passage.passageId(),
+                    Integer.toString(offset), quote == null ? "" : quote, sourceWindowId);
         GraphEvidence located = byId.get(evidenceId);
         if (located != null) {
             if (located.getSourceBlockId() == null && sourceBlockId != null) {
@@ -390,7 +462,8 @@ public final class SourceSemanticGraphBuilder {
             evidence.setEvidenceId(evidenceId);
             evidence.setDocumentId(source.documentId());
             evidence.setDocumentRevision(source.documentRevision());
-            evidence.setPassageId(passage.passageId());
+            evidence.setPassageId(passage == null ? null : passage.passageId());
+            evidence.setSourceWindowId(sourceWindowId);
             // Do not claim an exact page or character span for a model-reported quote.
             if (offset >= 0) evidence.setPageNumber(passage.pageNumber());
             if (offset >= 0 && passage.hasExactSpan()) {
@@ -401,7 +474,7 @@ public final class SourceSemanticGraphBuilder {
             evidence.setQuote(quote);
             evidence.setExtractionRunId(runId);
             evidence.setExtractionMethod(offset >= 0 ? "LLM_QUOTE_MATCHED"
-                : "LLM_REPORTED_QUOTE_UNVERIFIED");
+                : passage == null ? "LLM_REPORTED_WINDOW_QUOTE_UNVERIFIED" : "LLM_REPORTED_QUOTE_UNVERIFIED");
             evidence.setReviewStatus("UNREVIEWED");
             return evidence;
         });

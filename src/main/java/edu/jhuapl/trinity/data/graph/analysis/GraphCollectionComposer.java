@@ -291,6 +291,7 @@ public final class GraphCollectionComposer {
         GraphEvidence c = new GraphEvidence();
         c.setEvidenceId(e.getEvidenceId()); c.setDocumentId(e.getDocumentId());
         c.setDocumentRevision(e.getDocumentRevision()); c.setPassageId(e.getPassageId());
+        c.setSourceWindowId(e.getSourceWindowId()); c.setSourceBlockId(e.getSourceBlockId());
         c.setPageNumber(e.getPageNumber()); c.setSectionId(e.getSectionId());
         c.setStartOffset(e.getStartOffset()); c.setEndOffset(e.getEndOffset());
         c.setSpanCoordinateSystem(e.getSpanCoordinateSystem()); c.setQuote(e.getQuote());

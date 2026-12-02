@@ -303,3 +303,37 @@ The original Milestone 1 delta introduced an allowlisted 12-predicate v1 catalog
 - **Safeguards:** Preserve cancellation, source document identity, reported quotes (without invented offsets), the V2 catalog, model/transport settings, Classic Poincare layout and scene graph performance. No extra GUI pane, no network request, no unit tests or configuration JSON.
 
 **Runtime acceptance checklist:** Re-run `concepcia_english.md` with previous window settings and `low` reasoning; inspect any `INSTANCE_OF` edges and `CLASS` node counts without requiring a nonzero taxonomy. Check formatting identity variants and kind conflicts, and confirm no distinct devices merge from shared model names. Open the resulting Context Graph and right-click → **Export Graph JSON...**; verify `.json` can be loaded by existing Trinity graph import, including `GraphEvidence` and provenance. Cancel the chooser and verify no file is created. Verify export disabled for an empty graph and no UI freeze for representative graph size.
+
+## November 30, 2026 — Semantic Review and Enrichment Follow-up
+
+**Implementation status:** Production source delta prepared; Java syntax checked, full JDK 25/JavaFX integration build and live Qwen runtime require confirmation in the user's checkout. This delta builds on the last Document Linking Response Contract fix (which the user subsequently verified by extracting 97 entities and 77 claims with 17 classifications).
+
+The full pipeline is now:
+
+1. Local entity+relationship extraction per source window.
+2. Conservative source-checked explicit-alias pass when multiple source windows and Document-wide Analysis is enabled.
+3. Document-wide linking per two windows, allowing source-supported endpoint entities.
+4. **Semantic review** per two windows: IDs `c1`... are assigned to current claims. Return bounded `actions[]` (at most 40): `REMOVE`, `CORRECT`, `FLAG` and `MERGE_ENTITY`. The first two actions may edit claims only by existing stable claim IDs. Corrected endpoints must already be known identities and use the 12 finite canonical predicates; identity merge suggestions are **recorded but NOT automatically applied**. Removed claims and corrected claims are retained in `runProvenance.parameters.semanticReviewAudit`, including LLM rationale and the original reported quote. All remaining claims remain UNREVIEWED, never machine-certified as true.
+5. **Hierarchy and semantic enrichment:** bounded windows are re-read with a compact graph catalog; the model may add missing source-supported `PART_OF`, `INSTANCE_OF`, `SUBCLASS_OF` and other approved relations, including `EVENT` projects and their planned `PRODUCES` deliverables when the original source supports them. Existing exact edge duplicates consolidate deterministically while retaining their distinct evidence IDs. Source window context is bounded to 52,000 characters per enrichment request, with additional batches if necessary; no window is silently dropped.
+6. Kind reconciliation and class normalization, typed graph build, strict semantic validation, and single successful publication. Any malformed required stage or cancellation aborts publication.
+
+The 3-window example is expected to make **9 requests**, not 6: three local, one alias, two linking, two review, one enrichment. Review/enrichment are enabled by the existing Document-wide Analysis selection (without adding more GUI controls). `KnowledgeGraphExtractionConfig` now carries additional booleans and retains its original 5- and 6-argument constructors.
+
+New editable prompts: `services/knowledgeGraphReviewPrompt.txt` and `services/knowledgeGraphEnrichmentPrompt.txt`, with matching bundled fallbacks under `src/main/resources/edu/jhuapl/trinity/prompts/`. The existing linking prompt additionally cautions against creating cross-section location edges and treating pre-generated RELATIONSHIPS notes as primary source. All Jackson-annotated new LLM response DTOs remain in `edu.jhuapl.trinity.data.messages.llm`.
+
+New diagnostic counters include review requests, review corrections, removed claims, flags, review-only merge suggestions, review claims omitted due to the 100-claim prompt cap, enrichment requests and candidates, and consolidated duplicate edges. Review change audit and counters appear in graph run provenance.
+
+**Security/provenance:** the original source is supplied as untrusted data; no citation offset matching is reintroduced. Review and enrichment model output is not human verification. Automatically applied model corrections/removals can still be wrong; review the exported audit and source context. Identity merges are deliberately review-only. No new graph predicate, new JavaFX viewer controls, tests, test URLs, JSON config or external service calls were added.
+
+**Outstanding runtime checks:** compile under current JDK 25 project and installed dependencies; verify response JSON for both new prompts at reasoning `low`, stage request counts, evidence preservation/deduplication, audit serialization and export/reimport. RGB rendering and source-derived hierarchy 3D layout are separate milestones.
+
+
+---
+
+## December 1, 2026 - Extraction count targets and Hyperdrive Text actions
+
+- Entity and relationship count settings are **LLM output targets**, not hard response-validity limits. `KnowledgeGraphExtractionConfig` accepts 1..500 targets and defaults to 40/40; `KnowledgeGraphExtractionPane` names them "Target entities/relationships per request".
+- `SourceSemanticExtractionEngine.parseBatch` accepts complete valid responses above the configured targets up to independent safety ceilings of 2,000 entity records and 2,000 relation records. Never truncate otherwise valid records just to fit the configured target. Existing canonical V2 predicate and identity validation still apply. Identity alias and review action arrays similarly have safety ceilings distinct from their existing 40-record prompt targets.
+- Temporary opt-in diagnostics (`TRINITY_SEMANTIC_DIAGNOSTICS=true`) now record structured per-request counts of configured targets, returned arrays, accepted declared entities, recovered endpoints, accepted relationships, rejected records and over-target counts; snapshot and raw prompt/response tracing are preserved. Full review and enrichment behavior is unchanged.
+- Hyperdrive -> Text replaces the five bottom-row action buttons with a single `Text Actions` JavaFX MenuButton containing the same five action labels and handlers. The existing right-click menu, 3D graph workflow, and external prompt resources remain unchanged.
+- Full Java/JavaFX runtime and Java 25 compile validation is pending in Trinity's actual build environment. No unit tests were generated.

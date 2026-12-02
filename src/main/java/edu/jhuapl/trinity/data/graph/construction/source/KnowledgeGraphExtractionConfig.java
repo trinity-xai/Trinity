@@ -1,24 +1,35 @@
 package edu.jhuapl.trinity.data.graph.construction.source;
 
-/** Immutable, per-run options for source-grounded knowledge graph extraction. */
+/** Immutable, per-run options for source-grounded knowledge graph extraction.
+ * maxEntities/maxRelations are prompt targets, NOT parser acceptance limits. */
 public record KnowledgeGraphExtractionConfig(
         WindowStrategy windowStrategy,
         int maxWindowCharacters,
         int overlapCharacters,
         int maxEntities,
         int maxRelations,
-        boolean documentWideAnalysis) {
+        boolean documentWideAnalysis,
+        boolean semanticReview,
+        boolean hierarchyEnrichment) {
 
     public enum WindowStrategy { SEMANTIC, FIXED }
 
     public static KnowledgeGraphExtractionConfig defaults() {
-        return new KnowledgeGraphExtractionConfig(WindowStrategy.SEMANTIC, 6000, 600, 20, 18, true);
+        return new KnowledgeGraphExtractionConfig(WindowStrategy.SEMANTIC, 6000, 600, 40, 40,
+            true, true, true);
     }
 
     /** Preserves existing source integrations using the original five-argument constructor. */
     public KnowledgeGraphExtractionConfig(WindowStrategy strategy, int windowChars,
             int overlap, int entities, int relations) {
-        this(strategy, windowChars, overlap, entities, relations, true);
+        this(strategy, windowChars, overlap, entities, relations, true, true, true);
+    }
+
+    /** Keep existing six-argument UI and integration callers source-compatible. */
+    public KnowledgeGraphExtractionConfig(WindowStrategy strategy, int windowChars,
+            int overlap, int entities, int relations, boolean documentWide) {
+        this(strategy, windowChars, overlap, entities, relations, documentWide,
+            documentWide, documentWide);
     }
 
     public KnowledgeGraphExtractionConfig {
@@ -29,8 +40,8 @@ public record KnowledgeGraphExtractionConfig(
         if (overlapCharacters < 0 || overlapCharacters >= maxWindowCharacters / 2) {
             throw new IllegalArgumentException("Overlap must be nonnegative and less than half the window size");
         }
-        if (maxEntities < 1 || maxEntities > 40 || maxRelations < 1 || maxRelations > 40) {
-            throw new IllegalArgumentException("Entity and relationship limits must be between 1 and 40");
+        if (maxEntities < 1 || maxEntities > 500 || maxRelations < 1 || maxRelations > 500) {
+            throw new IllegalArgumentException("Entity and relationship targets must be between 1 and 500");
         }
     }
 }

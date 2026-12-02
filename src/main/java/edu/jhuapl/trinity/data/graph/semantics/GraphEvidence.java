@@ -16,6 +16,7 @@ public class GraphEvidence {
     private String documentId;
     private String documentRevision;
     private String passageId;
+    private String sourceWindowId; // optional extraction-window reference, scoped to extractionRunId
     private String sourceBlockId; // optional, stable within original source passage
     private Integer pageNumber; // 1-based, optional
     private String sectionId;
@@ -38,6 +39,8 @@ public class GraphEvidence {
     public void setDocumentRevision(String documentRevision) { this.documentRevision = documentRevision; }
     public String getPassageId() { return passageId; }
     public void setPassageId(String passageId) { this.passageId = passageId; }
+    public String getSourceWindowId() { return sourceWindowId; }
+    public void setSourceWindowId(String sourceWindowId) { this.sourceWindowId = sourceWindowId; }
     public String getSourceBlockId() { return sourceBlockId; }
     public void setSourceBlockId(String sourceBlockId) { this.sourceBlockId = sourceBlockId; }
     public Integer getPageNumber() { return pageNumber; }

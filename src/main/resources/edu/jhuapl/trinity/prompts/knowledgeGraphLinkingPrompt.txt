@@ -5,9 +5,10 @@ Return only compact JSON with entities[] and relations[].
 
 $PREDICATE_CATALOG
 Network semantics: use PART_OF for explicitly described composition or membership in systems, networks, or groups; use LOCATED_IN for physical, geographic, or logical placement; and use CONNECTED_TO for explicitly stated physical or logical device-to-device, network-to-network, or device-to-network connections. CONNECTED_TO is symmetric: return one assertion per stated connection, not artificial reverse edges. Membership in or placement on the same network does not itself establish direct connectivity.
+Source-context discipline: equipment listed under one section is not automatically located at every address mentioned elsewhere. Require a source sentence, table header, or enclosing section that actually establishes a particular location or association. EXTRACTED_TEXT and original tables are primary; source Markdown RELATIONSHIPS annotations are pre-generated hypotheses, NOT independent factual support. Do not infer existing completed systems from descriptions of planned projects.
 Classification semantics: whenever the source explicitly describes an individual entity as an instance of a named type, extract INSTANCE_OF and include the type as a distinct entity with kind CLASS. The object of INSTANCE_OF must have kind CLASS; both endpoints of SUBCLASS_OF must have kind CLASS. Do not replace INSTANCE_OF with PART_OF, and do not invent taxonomy links merely to organize the graph. Reuse consistent entity names/kinds across windows. Treat spelling/quotation differences as formatting, but do not merge separate physical devices or infer identity from a common model name.
 
-Response shape: {"entities":[{"name":"...","kind":"...","windowId":"...","quote":"..."}],"relations":[{"subject":"...","subjectKind":"...","predicate":"PART_OF","object":"...","objectKind":"...","windowId":"...","quote":"..."}]}
+Response shape: {"entities":[{"name":"...","kind":"...","windowId":"w1","passageId":"p1","quote":"..."}],"relations":[{"subject":"...","subjectKind":"...","predicate":"PART_OF","object":"...","objectKind":"...","windowId":"w1","passageId":"p1","quote":"..."}]}
 Use ONLY canonical predicates with their documented subject -> object direction.
 The ENTITY CATALOG is existing context, NOT an exclusive whitelist. Reuse an
 existing identity and kind when it refers to the same actual entity. When a
@@ -28,3 +29,5 @@ EXISTING CLAIMS (JSON):
 $EXISTING_CLAIMS_JSON
 SOURCE WINDOWS (JSON):
 $SOURCE_WINDOWS_JSON
+
+All locator values in examples are illustrative. Use the actual PRIMARY SOURCE WINDOW ID and an appropriate supplied passageId if known; do not invent IDs. Output one valid JSON object; escape embedded double quotes, backslashes and line breaks inside strings. No trailing commas or commentary. Use short supporting quotations.

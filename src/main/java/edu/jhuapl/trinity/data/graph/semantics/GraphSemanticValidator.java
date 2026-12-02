@@ -97,10 +97,16 @@ public final class GraphSemanticValidator {
                     error(issues, "DUPLICATE_EVIDENCE_ID", path,
                         "Repeated evidenceId " + evidence.getEvidenceId());
                 }
-                if (strict && (blank(evidence.getDocumentId())
-                    || blank(evidence.getDocumentRevision()) || blank(evidence.getPassageId()))) {
+                boolean windowOnly = blank(evidence.getPassageId())
+                    && !blank(evidence.getSourceWindowId()) && !blank(evidence.getExtractionRunId())
+                    && "LLM_REPORTED_WINDOW_QUOTE_UNVERIFIED".equals(evidence.getExtractionMethod())
+                    && evidence.getStartOffset() == null && evidence.getEndOffset() == null
+                    && evidence.getPageNumber() == null && blank(evidence.getSourceBlockId())
+                    && blank(evidence.getSpanCoordinateSystem());
+                if (strict && (blank(evidence.getDocumentId()) || blank(evidence.getDocumentRevision())
+                    || blank(evidence.getPassageId()) && !windowOnly)) {
                     error(issues, "EVIDENCE_SOURCE", path,
-                        "Typed passage evidence requires documentId, documentRevision and passageId");
+                        "Typed evidence requires document identity and a passage or unverified extraction window");
                 }
                 if (evidence.getPageNumber() != null && evidence.getPageNumber() < 1) {
                     error(issues, "EVIDENCE_PAGE", path, "pageNumber must be 1-based");

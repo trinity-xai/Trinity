@@ -26,6 +26,8 @@ import edu.jhuapl.trinity.data.messages.xai.FeatureCollection;
 import edu.jhuapl.trinity.data.messages.xai.FeatureVector;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.EmbeddingBatchResponseValidator;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.BatchRequestManager;
+import edu.jhuapl.trinity.javafx.components.hyperdrive.SemanticLocalBatchExecutor;
+import edu.jhuapl.trinity.data.graph.construction.source.SemanticExtractionProgress;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.CaptionChooserBox;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.ChooseCaptionsTask;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.HyperdriveTask.REQUEST_STATUS;
@@ -76,6 +78,7 @@ import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.MenuButton;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.Tooltip;
 import javafx.scene.control.ScrollPane;
@@ -177,7 +180,6 @@ public class HyperdrivePane extends LitPathPane {
     ArrayList<File> textFilesList;
     ListView<EmbeddingsImageListItem> imageEmbeddingsListView;
     ListView<EmbeddingsTextListItem> textEmbeddingsListView;
-    private Button extractKnowledgeButton;
     private Task<SourceSemanticExtractionEngine.Result> knowledgeExtractionTask;
     private KnowledgeGraphExtractionPane knowledgeExtractionPane;
     private KnowledgeGraphExtractionConfig knowledgeExtractionConfig = KnowledgeGraphExtractionConfig.defaults();
@@ -369,19 +371,16 @@ public class HyperdrivePane extends LitPathPane {
         textFileControlsBox.setAlignment(Pos.CENTER);
         textEmbeddingsBorderPane.setTop(textFileControlsBox);
 
-        Button getTextEmbeddingsButton = new Button("Request Embeddings");
-        getTextEmbeddingsButton.setWrapText(true);
-        getTextEmbeddingsButton.setTextAlignment(TextAlignment.CENTER);
-        getTextEmbeddingsButton.setOnAction(e -> {
+        // Keep the five existing Text actions without occupying the full bottom row.
+        MenuItem requestTextEmbeddingsItem = new MenuItem("Request Embeddings");
+        requestTextEmbeddingsItem.setOnAction(e -> {
             if (!textEmbeddingsListView.getItems().isEmpty()) {
                 requestTextEmbeddingsTask();
             }
         });
-        //add controls to execute over embeddings to the bottom
-        Button clearTextEmbeddingsButton = new Button("Clear All");
-        clearTextEmbeddingsButton.setWrapText(true);
-        clearTextEmbeddingsButton.setTextAlignment(TextAlignment.CENTER);
-        clearTextEmbeddingsButton.setOnAction(e -> {
+
+        MenuItem clearTextEmbeddingsItem = new MenuItem("Clear All");
+        clearTextEmbeddingsItem.setOnAction(e -> {
             if (activeTextSimilarityTask != null) activeTextSimilarityTask.cancel();
             textPreparationGeneration.incrementAndGet();
             textJobGeneration.incrementAndGet();
@@ -396,12 +395,9 @@ public class HyperdrivePane extends LitPathPane {
             refreshTextFileCount();
             baseTextArea.clear();
         });
-        clearTextEmbeddingsButton.setCancelButton(true);
 
-        Button clearCompleteTextEmbeddingsButton = new Button("Clear Complete");
-        clearCompleteTextEmbeddingsButton.setWrapText(true);
-        clearCompleteTextEmbeddingsButton.setTextAlignment(TextAlignment.CENTER);
-        clearCompleteTextEmbeddingsButton.setOnAction(e -> {
+        MenuItem clearCompleteTextEmbeddingsItem = new MenuItem("Clear Complete");
+        clearCompleteTextEmbeddingsItem.setOnAction(e -> {
             List<EmbeddingsTextListItem> keep = textEmbeddingsListView.getItems()
                 .stream().filter(i -> !i.embeddingsReceived()).toList();
             textEmbeddingsListView.getItems().clear();
@@ -410,30 +406,27 @@ public class HyperdrivePane extends LitPathPane {
             refreshTextFileCount();
         });
 
-        Button injectTextFeaturesButton = new Button("Inject Features");
-        injectTextFeaturesButton.setWrapText(true);
-        injectTextFeaturesButton.setTextAlignment(TextAlignment.CENTER);
-        injectTextFeaturesButton.setOnAction(e -> {
+        MenuItem injectTextFeaturesItem = new MenuItem("Inject Features");
+        injectTextFeaturesItem.setOnAction(e -> {
             currentTextFeatureList.clear();
             currentTextFeatureList.addAll(textEmbeddingsListView.getItems().stream()
-                .filter(EmbeddingsTextListItem::embeddingsReceived) //only inject if the embeddings are set
+                .filter(EmbeddingsTextListItem::embeddingsReceived)
                 .map(EmbeddingsTextListItem::getFeatureVector)
                 .toList());
             FeatureCollection fc = new FeatureCollection();
             fc.setFeatures(currentTextFeatureList);
-            injectTextFeaturesButton.getScene().getRoot().fireEvent(
+            textEmbeddingsBorderPane.getScene().getRoot().fireEvent(
                 new FeatureVectorEvent(FeatureVectorEvent.NEW_FEATURE_COLLECTION, fc));
         });
 
-        extractKnowledgeButton = new Button("Extract Knowledge Graph 3D");
-        extractKnowledgeButton.setWrapText(true);
-        extractKnowledgeButton.setTextAlignment(TextAlignment.CENTER);
-        extractKnowledgeButton.setOnAction(e -> extractSelectedKnowledgeGraph());
-        HBox textControlsBox = new HBox(10,
-            getTextEmbeddingsButton, clearTextEmbeddingsButton,
-            clearCompleteTextEmbeddingsButton, injectTextFeaturesButton,
-            extractKnowledgeButton
-        );
+        MenuItem extractKnowledgeActionItem = new MenuItem("Extract Knowledge Graph 3D");
+        extractKnowledgeActionItem.setOnAction(e -> extractSelectedKnowledgeGraph());
+
+        MenuButton textActionsMenuButton = new MenuButton("Text Actions");
+        textActionsMenuButton.getItems().addAll(requestTextEmbeddingsItem,
+            clearTextEmbeddingsItem, clearCompleteTextEmbeddingsItem,
+            injectTextFeaturesItem, extractKnowledgeActionItem);
+        HBox textControlsBox = new HBox(10, textActionsMenuButton);
         textControlsBox.setAlignment(Pos.CENTER);
         textEmbeddingsBorderPane.setBottom(textControlsBox);
 
@@ -1943,7 +1936,7 @@ public class HyperdrivePane extends LitPathPane {
         input.getMessages().add(message);
         input.setModel(currentChatModel);
         applyChatReasoningEffort(input);
-        input.setMax_tokens(1024);
+//        input.setMax_tokens(1024);
         input.setTemperature(0.1);
         int requestId = requestNumber.getAndIncrement();
         pendingTopicSummaries.put(requestId, new PendingTopicSummary(topic, topic.name()));
@@ -2269,35 +2262,42 @@ public class HyperdrivePane extends LitPathPane {
         knowledgeExtractionConfig = config;
         final int activeTotalRequests = diagnostic ? 1 : requests;
         final long extractionTimeoutMillis = requestTimeoutMS;
+        final int extractionMaxInFlight = maxInFlightBatches;
+        final long extractionRequestDelay = requestDelay;
+        final AtomicReference<SemanticExtractionProgress.Snapshot> latestRequestProgress = new AtomicReference<>();
         // Freeze the choice for this extraction run; future GUI changes apply to new runs.
         final String extractionReasoningEffort = chatReasoningEffort;
         final AtomicReference<SourceSemanticExtractionEngine.Diagnostic> diagnosticOutcome =
             new AtomicReference<>();
         Task<SourceSemanticExtractionEngine.Result> task = new Task<>() {
             @Override protected SourceSemanticExtractionEngine.Result call() throws Exception {
-                AtomicReference<CompletableFuture<ChatCompletionsOutput>> outstanding =
-                    new AtomicReference<>();
+                // Every local worker owns its own managed REST future. Cancellation of
+                // the phase interrupts the workers and cancels all still-active futures.
+                var outstanding = java.util.concurrent.ConcurrentHashMap.<CompletableFuture<ChatCompletionsOutput>>newKeySet();
                 try {
                     final java.util.concurrent.atomic.AtomicInteger started =
                         new java.util.concurrent.atomic.AtomicInteger();
                     SourceSemanticExtractionEngine.Responder responder = prompt -> {
-                        if (isCancelled()) throw new java.util.concurrent.CancellationException();
+                        if (isCancelled() || Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
                         int activeRequest = started.incrementAndGet();
+                        var requestPlan = latestRequestProgress.get();
+                        String requestDenominator = diagnostic ? "1" : requestPlan == null
+                            ? "estimate:" + activeTotalRequests
+                            : (requestPlan.totalPlanFinal() ? "" : "estimate:") + (requestPlan.totalPlanned() + requestPlan.retryAttempts());
                         long requestStartNanos = System.nanoTime();
                         String mode = diagnostic ? "diagnostic" : "full";
-                        updateMessage("Request " + activeRequest + " / " + activeTotalRequests + " dispatched");
+                        if (diagnostic) updateMessage("Diagnostic - 0/1 complete | 1 active | 0 queued (w1)");
                         // Temporary diagnostic logging: the console receives this even when
                         // application logging is configured to suppress INFO entries.
                         // Never log prompts, source text, credentials or service endpoints.
                         LOG.warn("Knowledge extraction REQUEST START mode={} request={}/{}, "
                                 + "model={}, promptChars={}, timeoutMs={}, stream=false, "
                                 + "maxTokensOverride=false, reasoningEffort={}",
-                            mode, activeRequest, activeTotalRequests, model, prompt.length(),
+                            mode, activeRequest, requestDenominator, model, prompt.length(),
                             extractionTimeoutMillis,
                             extractionReasoningEffort == null ? "omitted" : extractionReasoningEffort);
-                        notifyTerminalWarning("Knowledge extraction " + mode + " request "
-                            + activeRequest + "/" + activeTotalRequests + " sent; timeout "
-                            + (extractionTimeoutMillis / 1000) + "s", scene);
+                        // The existing progress indicator reports active requests; avoid one
+                        // terminal notification per concurrent request.
                         ChatCompletionsInput input = new ChatCompletionsInput();
                         input.setModel(model);
                         input.setReasoning_effort(extractionReasoningEffort);
@@ -2311,9 +2311,11 @@ public class HyperdrivePane extends LitPathPane {
                         content.setText(prompt);
                         userMessage.addContent(content);
                         input.getMessages().add(userMessage);
+                        if (isCancelled() || Thread.currentThread().isInterrupted())
+                            throw new java.util.concurrent.CancellationException();
                         CompletableFuture<ChatCompletionsOutput> future =
                             RestAccessLayer.requestManagedChatCompletion(input, extractionTimeoutMillis);
-                        outstanding.set(future);
+                        outstanding.add(future);
                         ChatCompletionsOutput output;
                         try {
                             // Poll on the worker thread, not the FX thread. The final
@@ -2322,7 +2324,7 @@ public class HyperdrivePane extends LitPathPane {
                                 + TimeUnit.MILLISECONDS.toNanos(extractionTimeoutMillis + 5000L);
                             long nextHeartbeatMillis = 30000L;
                             while (true) {
-                                if (isCancelled()) throw new java.util.concurrent.CancellationException();
+                                if (isCancelled() || Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
                                 long remainingNanos = deadline - System.nanoTime();
                                 if (remainingNanos <= 0) {
                                     throw new TimeoutException("Knowledge extraction response exceeded configured timeout");
@@ -2334,16 +2336,14 @@ public class HyperdrivePane extends LitPathPane {
                                 } catch (TimeoutException waiting) {
                                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(
                                         System.nanoTime() - requestStartNanos);
-                                    updateMessage("Request " + activeRequest + "/" + activeTotalRequests
-                                        + " waiting " + (elapsedMillis / 1000) + "s");
+                                    if (diagnostic) updateMessage("Diagnostic - 0/1 complete | 1 active | 0 queued (w1) | "
+                                        + (elapsedMillis / 1000) + "s");
                                     if (elapsedMillis >= nextHeartbeatMillis) {
                                         LOG.warn("Knowledge extraction REQUEST WAITING mode={} request={}/{}, "
                                                 + "elapsedMs={}, timeoutMs={}",
-                                            mode, activeRequest, activeTotalRequests,
+                                            mode, activeRequest, requestDenominator,
                                             elapsedMillis, extractionTimeoutMillis);
-                                        notifyTerminalWarning("Knowledge extraction request " + activeRequest
-                                            + "/" + activeTotalRequests + " still waiting after "
-                                            + (elapsedMillis / 1000) + "s", scene);
+
                                         nextHeartbeatMillis += 30000L;
                                     }
                                 }
@@ -2356,19 +2356,25 @@ public class HyperdrivePane extends LitPathPane {
                             }
                             LOG.warn("Knowledge extraction REQUEST FAILED mode={} request={}/{}, "
                                     + "elapsedMs={}, failureType={}, rootCauseType={}",
-                                mode, activeRequest, activeTotalRequests,
+                                mode, activeRequest, requestDenominator,
                                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStartNanos),
                                 failure.getClass().getSimpleName(), rootCause.getClass().getSimpleName());
-                            throw failure;
+                            if (isCancelled() || failure instanceof InterruptedException
+                                    || failure instanceof java.util.concurrent.CancellationException)
+                                throw failure;
+                            String detail = rootCause.getMessage();
+                            if (detail == null || !detail.matches("Chat completion HTTP [0-9]{3}"))
+                                detail = rootCause.getClass().getSimpleName();
+                            throw new IllegalStateException("Chat extraction request failed: " + detail);
                         } finally {
-                            outstanding.compareAndSet(future, null);
-                            if (isCancelled()) future.cancel(true);
+                            outstanding.remove(future);
+                            if (isCancelled() || Thread.currentThread().isInterrupted()) future.cancel(true);
                         }
                         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(
                             System.nanoTime() - requestStartNanos);
                         LOG.warn("Knowledge extraction RESPONSE ENVELOPE mode={} request={}/{}, "
                                 + "elapsedMs={}, choices={}",
-                            mode, activeRequest, activeTotalRequests, elapsedMillis,
+                            mode, activeRequest, requestDenominator, elapsedMillis,
                             output == null || output.getChoices() == null ? 0 : output.getChoices().size());
                         if (output == null || output.getChoices() == null || output.getChoices().isEmpty()) {
                             throw new IllegalStateException("Chat model returned no extraction choices");
@@ -2393,7 +2399,7 @@ public class HyperdrivePane extends LitPathPane {
                         LOG.warn("Knowledge extraction MODEL RESULT mode={} request={}/{}, "
                                 + "finishReason={}, promptTokens={}, completionTokens={}, "
                                 + "reasoningTokens={}, visibleChars={}, reasoningChars={}, elapsedMs={}",
-                            mode, activeRequest, activeTotalRequests, finishReason, promptTokens,
+                            mode, activeRequest, requestDenominator, finishReason, promptTokens,
                             completionTokens, reasoningTokens, visibleChars, reasoningChars, elapsedMillis);
                         if ("length".equalsIgnoreCase(finishReason)) {
                             throw new SourceSemanticExtractionEngine.OutputTruncatedException(
@@ -2432,20 +2438,27 @@ public class HyperdrivePane extends LitPathPane {
                     return SourceSemanticExtractionEngine.extract(selectedSource, model,
                         config, responder, this::isCancelled, counts -> {
                             LOG.warn("Knowledge extraction VALIDATED request={}/{}, entities={}, claims={}, rejected={}, whitespaceRecovered={}",
-                                counts.completedRequests(), counts.totalRequests(),
+                                counts.completedRequests(),
+                                latestRequestProgress.get() != null && latestRequestProgress.get().totalPlanFinal()
+                                    ? Integer.toString(counts.totalRequests()) : "estimate:" + counts.totalRequests(),
                                 counts.acceptedEntities(), counts.acceptedRelations(),
                                 counts.rejectedRecords(), counts.whitespaceRecovered());
-                            updateProgress(counts.completedRequests(), counts.totalRequests());
-                            updateMessage("Requests " + counts.completedRequests() + " / " + counts.totalRequests());
+
                             Platform.runLater(() -> {
                                 if (knowledgeExtractionTask == this && knowledgeExtractionPane != null) {
                                     knowledgeExtractionPane.updateCounts(counts);
                                 }
                             });
+                        }, new SemanticLocalBatchExecutor(extractionMaxInFlight, extractionRequestDelay,
+                            extractionTimeoutMillis), snapshot -> {
+                            latestRequestProgress.set(snapshot);
+                            // Task update methods coalesce background notifications on the FX thread.
+                            updateProgress(snapshot.overallProgress(), 1.0);
+                            updateMessage(snapshot.message());
                         });
                 } finally {
-                    CompletableFuture<ChatCompletionsOutput> active = outstanding.get();
-                    if (active != null && isCancelled()) active.cancel(true);
+                    for (var active : outstanding) active.cancel(true);
+                    outstanding.clear();
                 }
             }
         };
@@ -2458,7 +2471,7 @@ public class HyperdrivePane extends LitPathPane {
         textEmbeddingRequestIndicator.setPercentComplete(0.0);
         textEmbeddingRequestIndicator.setLabelLater(diagnostic
             ? "Diagnosing extraction" : "Extracting knowledge");
-        textEmbeddingRequestIndicator.setTopLabelLater("Requests 0 / " + activeTotalRequests);
+        textEmbeddingRequestIndicator.setTopLabelLater(diagnostic ? "Diagnostic - queued" : "Preparing extraction");
         textEmbeddingRequestIndicator.spin(true);
         if (!textEmbeddingRequestIndicator.inView()) textEmbeddingRequestIndicator.fadeBusy(false);
         task.progressProperty().addListener((obs, previous, progress) -> {
@@ -2508,24 +2521,40 @@ public class HyperdrivePane extends LitPathPane {
         task.setOnFailed(e -> {
             if (knowledgeExtractionTask != task) return;
             finishKnowledgeExtractionTask(task);
-            LOG.error("Semantic extraction failed for {}", selectedSource.sourceName(), task.getException());
             Throwable failure = task.getException();
-            if (knowledgeExtractionPane != null) knowledgeExtractionPane.executionFailed(
-                failure == null ? "unknown error" : failure.getMessage());
+            // Jackson/REST exceptions can contain raw document/model text. Never log their stack/body here.
+            LOG.error("Semantic extraction failed; type={}", failure == null ? "unknown" : failure.getClass().getSimpleName());
+            String detail = safeKnowledgeFailure(failure);
+            if (knowledgeExtractionPane != null) knowledgeExtractionPane.executionFailed(detail,
+                latestRequestProgress.get());
             notifyTerminalError((diagnostic ? "Knowledge extraction diagnostic failed: "
-                : "Knowledge extraction failed: ")
-                + (failure == null ? "unknown error" : failure.getMessage()), scene);
+                : "Knowledge extraction failed: ") + detail, scene);
         });
         task.setOnCancelled(e -> {
             if (knowledgeExtractionTask != task) return;
             finishKnowledgeExtractionTask(task);
-            if (knowledgeExtractionPane != null) knowledgeExtractionPane.executionCancelled();
+            if (knowledgeExtractionPane != null) knowledgeExtractionPane.executionCancelled(latestRequestProgress.get());
             notifyTerminalWarning(diagnostic ? "Knowledge extraction diagnostic cancelled"
                 : "Knowledge extraction cancelled", scene);
         });
         Thread worker = new Thread(task, "trinity-knowledge-extraction");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    private static String safeKnowledgeFailure(Throwable failure) {
+        if (failure == null) return "Unknown error";
+        String message = failure.getMessage();
+        if (message != null && (message.startsWith("Local window w")
+                || message.startsWith("Knowledge extraction stopped at window ")
+                || message.startsWith("Diagnostic window ")
+                || message.startsWith("Document-wide relationship discovery failed in ")
+                || message.startsWith("Semantic review failed in ")
+                || message.startsWith("Semantic hierarchy enrichment failed in ")
+                || message.startsWith("No canonical relationships were extracted.")
+                || message.startsWith("Chat extraction request failed: ")))
+            return message;
+        return failure.getClass().getSimpleName();
     }
 
     /** Called on the FX thread by the Task lifecycle handlers. */

@@ -31,6 +31,9 @@ public enum Prompts {
     public static final String KNOWLEDGE_GRAPH_RECOVERY_PROMPT_FILENAME = "knowledgeGraphExtractionRecoveryPrompt.txt";
     public static final String KNOWLEDGE_GRAPH_IDENTITY_PROMPT_FILENAME = "knowledgeGraphIdentityPrompt.txt";
     public static final String KNOWLEDGE_GRAPH_LINKING_PROMPT_FILENAME = "knowledgeGraphLinkingPrompt.txt";
+    public static final String KNOWLEDGE_GRAPH_REVIEW_PROMPT_FILENAME = "knowledgeGraphReviewPrompt.txt";
+    public static final String KNOWLEDGE_GRAPH_REVIEW_CONTRACT_FILENAME = "knowledgeGraphReviewContract.txt";
+    public static final String KNOWLEDGE_GRAPH_ENRICHMENT_PROMPT_FILENAME = "knowledgeGraphEnrichmentPrompt.txt";
     private static final String KNOWLEDGE_GRAPH_RESOURCE_ROOT = "/edu/jhuapl/trinity/prompts/";
     public static final String DEFAULT_CAPTION_PROMPT_TEXT =
         """
@@ -128,6 +131,25 @@ public enum Prompts {
         return loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_LINKING_PROMPT_FILENAME);
     }
 
+    public static String loadKnowledgeGraphReviewPrompt() throws IOException {
+        // Keep the supplemental wire-contract instructions separate from the editable
+        // review task template so existing services overrides still receive the contract.
+        return loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_REVIEW_CONTRACT_FILENAME)
+            + System.lineSeparator() + loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_REVIEW_PROMPT_FILENAME);
+    }
+
+    public static String loadKnowledgeGraphEnrichmentPrompt() throws IOException {
+        return loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_ENRICHMENT_PROMPT_FILENAME);
+    }
+
+    public static String loadKnowledgeGraphContextContract() throws IOException {
+        return loadKnowledgeGraphStagePrompt("knowledgeGraphContextContract.txt");
+    }
+
+    public static String loadKnowledgeGraphLocatorContract() throws IOException {
+        return loadKnowledgeGraphStagePrompt("knowledgeGraphLocatorContract.txt");
+    }
+
     private static String loadKnowledgeGraphStagePrompt(String filename) throws IOException {
         Path externalFile = Path.of(PROMPTS_DEFAULT_PATH).resolve(filename);
         if (Files.exists(externalFile)) {
@@ -162,6 +184,35 @@ public enum Prompts {
             .replace("$MAX_RELATIONS", Integer.toString(maxRelations))
             .replace("$ENTITY_CATALOG_JSON", java.util.Objects.requireNonNull(entityCatalogJson))
             .replace("$EXISTING_CLAIMS_JSON", java.util.Objects.requireNonNull(existingClaimsJson))
+            .replace("$SOURCE_WINDOWS_JSON", java.util.Objects.requireNonNull(sourceWindowsJson));
+    }
+
+    /** Review and enrichment use fixed, validated templates and already-known source context. */
+    public static String insertKnowledgeGraphReviewVariables(String template,
+            String claimsJson, String sourceWindowsJson, int maxActions) {
+        if (template == null || !template.contains("$CLAIMS_JSON")
+                || !template.contains("$SOURCE_WINDOWS_JSON")) {
+            throw new IllegalArgumentException("Review prompt missing required placeholders");
+        }
+        return withCanonicalPredicates(template)
+            .replace("$MAX_ACTIONS", Integer.toString(maxActions))
+            .replace("$CLAIMS_JSON", java.util.Objects.requireNonNull(claimsJson))
+            .replace("$SOURCE_WINDOWS_JSON", java.util.Objects.requireNonNull(sourceWindowsJson));
+    }
+
+    public static String insertKnowledgeGraphEnrichmentVariables(String template,
+            String catalogJson, String claimsJson, String sourceWindowsJson,
+            int maxEntities, int maxRelations) {
+        if (template == null || !template.contains("$ENTITY_CATALOG_JSON")
+                || !template.contains("$EXISTING_CLAIMS_JSON")
+                || !template.contains("$SOURCE_WINDOWS_JSON")) {
+            throw new IllegalArgumentException("Enrichment prompt missing required placeholders");
+        }
+        return withCanonicalPredicates(template)
+            .replace("$MAX_ENTITIES", Integer.toString(maxEntities))
+            .replace("$MAX_RELATIONS", Integer.toString(maxRelations))
+            .replace("$ENTITY_CATALOG_JSON", java.util.Objects.requireNonNull(catalogJson))
+            .replace("$EXISTING_CLAIMS_JSON", java.util.Objects.requireNonNull(claimsJson))
             .replace("$SOURCE_WINDOWS_JSON", java.util.Objects.requireNonNull(sourceWindowsJson));
     }
 

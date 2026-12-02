@@ -6,8 +6,8 @@ Network semantics: use PART_OF for explicitly described composition or membershi
 Classification semantics: whenever the source explicitly describes an individual entity as an instance of a named type, extract INSTANCE_OF and include the type as a distinct entity with kind CLASS. The object of INSTANCE_OF must have kind CLASS; both endpoints of SUBCLASS_OF must have kind CLASS. Do not replace INSTANCE_OF with PART_OF, and do not invent taxonomy links merely to organize the graph. Reuse consistent entity names/kinds across windows. Treat spelling/quotation differences as formatting, but do not merge separate physical devices or infer identity from a common model name.
 
 JSON response contract:
-{"entities":[{"name":"...","kind":"...","quote":"..."}],
- "relations":[{"subject":"...","subjectKind":"...","predicate":"SUBCLASS_OF","object":"...","objectKind":"...","quote":"..."}]}
+{"entities":[{"name":"...","kind":"...","windowId":"w1","passageId":"p1","quote":"..."}],
+ "relations":[{"subject":"...","subjectKind":"...","predicate":"SUBCLASS_OF","object":"...","objectKind":"...","windowId":"w1","passageId":"p1","quote":"..."}]}
 The predicate in the example is illustrative. Use ONLY canonical IDs from the catalog, with subject -> object direction. Do not invent predicates or force unsupported meanings.
 Entity kinds: $ENTITY_KINDS.
 Every subject and object in relations[] is also an entity. Include each distinct
@@ -23,3 +23,5 @@ If nothing is supported, return {"entities":[],"relations":[]}.
 
 SOURCE WINDOWS (JSON):
 $SOURCE_WINDOWS_JSON
+
+All locator values in examples are illustrative. Use the actual PRIMARY SOURCE WINDOW ID and an appropriate supplied passageId if known; do not invent IDs. Output one valid JSON object; escape embedded double quotes, backslashes and line breaks inside strings. No trailing commas or commentary. Use short supporting quotations.

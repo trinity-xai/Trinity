@@ -6,6 +6,7 @@ import edu.jhuapl.trinity.data.graph.GraphNode;
 import edu.jhuapl.trinity.data.graph.construction.source.KnowledgeGraphExtractionConfig;
 import edu.jhuapl.trinity.data.graph.construction.source.SourceDocumentSnapshot;
 import edu.jhuapl.trinity.data.graph.construction.source.SourceSemanticExtractionEngine;
+import edu.jhuapl.trinity.data.graph.construction.source.SemanticExtractionProgress;
 import edu.jhuapl.trinity.data.graph.semantics.GraphPredicateDefinition;
 import edu.jhuapl.trinity.data.graph.semantics.GraphPredicateFamily;
 import edu.jhuapl.trinity.data.graph.semantics.GraphSemanticCatalog;
@@ -52,8 +53,8 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
     private final ChoiceBox<KnowledgeGraphExtractionConfig.WindowStrategy> strategy = new ChoiceBox<>();
     private final Spinner<Integer> windowCharacters = new Spinner<>(512, 40000, 6000, 250);
     private final Spinner<Integer> overlapCharacters = new Spinner<>(0, 10000, 600, 100);
-    private final Spinner<Integer> maxEntities = new Spinner<>(1, 40, 20, 1);
-    private final Spinner<Integer> maxRelations = new Spinner<>(1, 40, 18, 1);
+    private final Spinner<Integer> maxEntities = new Spinner<>(1, 500, 40, 5);
+    private final Spinner<Integer> maxRelations = new Spinner<>(1, 500, 40, 5);
     private final ChoiceBox<String> executionMode = new ChoiceBox<>();
     private final CheckBox documentWideAnalysis = new CheckBox(
         "Document-wide entity reconciliation, relationships and hierarchy");
@@ -146,9 +147,10 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         options.setVgap(7);
         addOption(options, 0, "Maximum window characters", windowCharacters);
         addOption(options, 1, "Overlap characters", overlapCharacters);
-        addOption(options, 2, "Maximum entities per request", maxEntities);
-        addOption(options, 3, "Maximum relationships per request", maxRelations);
-        configuration.getChildren().add(options);
+        addOption(options, 2, "Target entities per request", maxEntities);
+        addOption(options, 3, "Target relationships per request", maxRelations);
+        configuration.getChildren().addAll(options,
+            new Label("Targets guide the model; valid responses may exceed them."));
         documentWideAnalysis.selectedProperty().addListener((obs, oldValue, value) -> refreshPlan());
         configuration.getChildren().add(documentWideAnalysis);
         Button reset = new Button("Reset defaults");
@@ -179,6 +181,8 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         configureTab.setContent(configScroll);
 
         progressBar.setMaxWidth(Double.MAX_VALUE);
+        activityLabel.setWrapText(true);
+        acceptedLabel.setWrapText(true);
         cancel.setDisable(true);
         cancel.setOnAction(e -> cancelAction.run());
         resultSummary.setEditable(false);
@@ -274,7 +278,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
                 SourceSemanticExtractionEngine.batches(source, config);
             int requests = SourceSemanticExtractionEngine.requestCount(source, config);
             planLabel.setText(planned.size() + " source windows / " + source.passages().size()
-                + " original passages; " + requests + " planned model requests (no automatic retries)");
+                + " original passages; " + requests + " estimated model requests; review batches determined after linking (no automatic retries)");
             int show = Math.min(40, planned.size());
             for (int i = 0; i < show; i++) {
                 var window = planned.get(i).get(0);
@@ -305,16 +309,15 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         progressBar.progressProperty().bind(task.progressProperty());
         activityLabel.textProperty().unbind();
         activityLabel.textProperty().bind(task.messageProperty());
-        acceptedLabel.setText("0 entities / 0 claims / 0 rejected; 0 / " + planned + " requests");
+        acceptedLabel.setText("0 entities / 0 claims / 0 rejected; " + (diagnostic ? "1 request" : "estimated " + planned + " requests"));
         resultSummary.setText("Extraction in progress. The configured source and model are frozen for this run.");
         tabs.getSelectionModel().select(progressResultsTab);
     }
 
     public void updateCounts(SourceSemanticExtractionEngine.WindowProgress counts) {
-        acceptedLabel.setText(counts.phase() + ": " + counts.acceptedEntities()
-            + " mentions / " + counts.acceptedRelations() + " candidate claims / "
-            + counts.rejectedRecords() + " rejected; " + counts.completedRequests()
-            + " / " + counts.totalRequests() + " requests");
+        acceptedLabel.setText(counts.acceptedEntities()
+            + " merged mentions / " + counts.acceptedRelations() + " candidate claims / "
+            + counts.rejectedRecords() + " rejected");
     }
 
     private void finishRun() {
@@ -329,6 +332,7 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
     public void diagnosticComplete(SourceSemanticExtractionEngine.Diagnostic result) {
         finishRun();
         activityLabel.setText("Diagnostic complete");
+        progressBar.setProgress(1);
         resultSummary.setText("Diagnostic completed successfully. No graph was published.\n\n"
             + "Window: " + result.windowId() + "\n"
             + "Source characters: " + result.sourceCharacters() + "\n"
@@ -346,21 +350,39 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
     public void extractionComplete(SourceSemanticExtractionEngine.Result result) {
         finishRun();
         activityLabel.setText("Extraction complete");
+        progressBar.setProgress(1);
         GraphDirectedCollection graph = result.graph();
         resultSummary.setText(summarize(graph, result));
         openGraph.setDisable(false);
     }
 
-    public void executionFailed(String message) {
+    public void executionFailed(String message) { executionFailed(message, null); }
+
+    public void executionFailed(String message, SemanticExtractionProgress.Snapshot snapshot) {
         finishRun();
         activityLabel.setText("Extraction failed");
-        resultSummary.setText("Extraction failed; no partial graph published.\n\n" + message);
+        progressBar.setProgress(snapshot == null ? 0 : Math.min(0.99, snapshot.overallProgress()));
+        resultSummary.setText("Extraction failed; no partial graph published.\n\n" + message
+            + terminalRequestSummary(snapshot));
     }
 
-    public void executionCancelled() {
+    public void executionCancelled() { executionCancelled(null); }
+
+    public void executionCancelled(SemanticExtractionProgress.Snapshot snapshot) {
         finishRun();
         activityLabel.setText("Extraction cancelled");
-        resultSummary.setText("Extraction cancelled; no partial graph published.");
+        progressBar.setProgress(snapshot == null ? 0 : Math.min(0.99, snapshot.overallProgress()));
+        resultSummary.setText("Extraction cancelled; no partial graph published." + terminalRequestSummary(snapshot));
+    }
+
+    private static String terminalRequestSummary(SemanticExtractionProgress.Snapshot snapshot) {
+        if (snapshot == null) return "";
+        // Cancellation may reach the FX handler before the coordinator publishes its terminal snapshot.
+        return "\n\nPhase: " + snapshot.phase() + "\nValidated: " + snapshot.completed()
+            + "/" + snapshot.planned() + "\nFailed: " + snapshot.failed()
+            + "\nAborted: " + (snapshot.cancelled() + snapshot.active() + snapshot.queued())
+            + "\nTotal validated batches: " + snapshot.totalValidated() + "/" + snapshot.totalPlanned()
+            + "\nAdditional JSON retry attempts: " + snapshot.retryAttempts();
     }
 
     private static String formatRejectionReasons(Map<String, Integer> reasons) {
@@ -419,11 +441,19 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
             largest = Math.max(largest, count);
         }
         StringBuilder summary = new StringBuilder("Source-grounded graph extraction completed\n\n");
-        summary.append("Requests: ").append(result.requests()).append('\n')
+        summary.append("Validated request batches: ").append(result.requests()).append('\n')
+            .append("Network request attempts: ").append(graph.getRunProvenance() == null ? result.requests() : graph.getRunProvenance()
+                .getParameters().getOrDefault("extractionNetworkAttempts", result.requests())).append('\n')
+            .append("Additional enrichment JSON retry attempts: ").append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("hierarchyEnrichmentJsonRetries", 0)).append('\n')
+            .append("Window-only mention records (passage unresolved): ").append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("windowOnlyMentionRecords", 0)).append('\n')
+            .append("Window-only claim records (passage unresolved): ").append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("windowOnlyClaimRecords", 0)).append('\n')
             .append("Document-wide explicit aliases: ").append(result.explicitAliases()).append('\n')
             .append("Document-wide relationship candidates: ").append(result.documentLinkClaims()).append('\n')
             .append("Document-wide hierarchy candidates: ").append(result.documentHierarchyClaims()).append('\n')
-            .append("Catalog entities omitted from linking prompts: ").append(result.contextNamesOmitted()).append('\n')
+            .append("Initial catalog entities absent from all linking prompts: ").append(result.contextNamesOmitted()).append('\n')
             .append("New document-wide entity identities: ").append(result.newDocumentLinkEntities()).append('\n')
             .append("Relationship endpoint entities recovered: ").append(result.endpointEntitiesRecovered()).append('\n')
             .append("Entity/endpoint kinds inferred: ").append(result.endpointKindsInferred()).append('\n')
@@ -436,6 +466,33 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
             .append("Identity names with conflicting kinds (review): ")
             .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
                 .getParameters().getOrDefault("identityNamesWithConflictingKinds", 0)).append('\n')
+            .append("Semantic review requests: ").append(result.reviewRequests()).append('\n')
+            .append("Review claims assigned / eligible: ").append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("semanticReviewAssignedClaims", 0)).append(" / ")
+            .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("semanticReviewEligibleClaims", 0)).append('\n')
+            .append("Model review actions returned: ").append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("semanticReviewModelActionsReturned", 0)).append('\n')
+            .append("Rejected review actions: ").append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("semanticReviewRejectedActions", 0)).append('\n')
+            .append("Review claims omitted due to prompt limits: ")
+            .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("semanticReviewClaimsOmittedFromPrompt", 0)).append('\n')
+            .append("LLM review corrections applied (UNREVIEWED): ").append(result.reviewCorrections()).append('\n')
+            .append("LLM review claims removed with audit trail: ").append(result.reviewRemovals()).append('\n')
+            .append("LLM review claims flagged for inspection: ").append(result.reviewFlags()).append('\n')
+            .append("LLM identity merge suggestions (NOT applied): ").append(result.reviewMergeSuggestions()).append('\n')
+            .append("Hierarchy enrichment requests: ").append(result.enrichmentRequests()).append('\n')
+            .append("Enrichment candidate claims: ").append(result.enrichmentClaims()).append('\n')
+            .append("Enrichment assertions skipped after review: ").append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("hierarchyEnrichmentRetiredAssertionsSkipped", 0)).append('\n')
+            .append("Enrichment new entity identities: ").append(result.enrichmentNewEntities()).append('\n')
+            .append("New enrichment identities without an accepted enrichment relationship: ")
+            .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("hierarchyEnrichmentStandaloneNewIdentities", 0)).append('\n')
+            .append("Duplicate exact assertions consolidated: ")
+            .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
+                .getParameters().getOrDefault("duplicateAssertionsConsolidated", 0)).append('\n')
             .append("Identities consolidated from formatting variants: ")
             .append(graph.getRunProvenance() == null ? 0 : graph.getRunProvenance()
                 .getParameters().getOrDefault("identityFormattingVariantGroups", 0)).append('\n')
@@ -465,7 +522,8 @@ public final class KnowledgeGraphExtractionPane extends LitPathPane {
         kinds.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
             .forEach(entry -> summary.append("  ").append(entry.getKey()).append(": ")
                 .append(entry.getValue()).append('\n'));
-        summary.append("\nAll extracted claims remain UNREVIEWED. Quotations are LLM-reported, not verified source spans.");
+        summary.append("\nAll retained extracted claims remain UNREVIEWED, including LLM-corrected or enriched claims. "
+            + "Review proposals are not human validation. Quotations are LLM-reported, not verified source spans.");
         return summary.toString();
     }
 }
