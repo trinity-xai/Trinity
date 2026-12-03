@@ -15,7 +15,7 @@ public class AliveModels {
     //<editor-fold defaultstate="collapsed" desc="JSON Payload">
     /*
         {
-            "alive_models":[
+            "data":[
                 {"id":"intfloat/multilingual-e5-large"},
                 {"id":"intfloat/e5-large-v2"},
                 {"id":"BAAI/bge-large-en-v1.5"},
@@ -27,24 +27,24 @@ public class AliveModels {
      */
     //</editor-fold>
 
-    private List<AiModel> alive_models;
+    private List<AiModel> data;
 
     public AliveModels() {
-        alive_models = new ArrayList<>();
+        data = new ArrayList<>();
     }
 
     /**
-     * @return the alive_models
+     * @return the data
      */
-    public List<AiModel> getAlive_models() {
-        return alive_models;
+    public List<AiModel> getData() {
+        return data;
     }
 
     /**
-     * @param alive_models the alive_models to set
+     * @param data the data to set
      */
-    public void setAlive_models(List<AiModel> alive_models) {
-        this.alive_models = alive_models;
+    public void setData(List<AiModel> data) {
+        this.data = data;
     }
 
 }

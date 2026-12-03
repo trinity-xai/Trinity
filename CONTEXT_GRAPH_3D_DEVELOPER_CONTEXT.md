@@ -1,17 +1,19 @@
 # Context Graph 3D — Developer Context and Implementation Guide
 
 **Project:** Trinity XAI — Java / JavaFX (current subsystem guidance targets Java 25; confirm toolchain in checkout)  
-**Status:** Living architectural and implementation context, updated 2026-11-06  
+**Status:** Living architectural and implementation context  
 **Audience:** Human contributors and coding agents  
 **Scope:** Dedicated Context Graph 3D viewer, graph model, layouts, rendering, controls, camera, interactions, performance and planned improvements.
 
 > This document records accepted behavior and measured results, not a claim that every source snapshot is current. Always inspect the latest checkout and preserve user-verified changes. Proposed items are explicitly labeled.
 
-## 1. Mission and scope
+## 1. Purpose and scope
 
 Context Graph 3D is Trinity's dedicated interactive 3D graph projection for exploring relationships and multiscale contextual hierarchies, including semantic connections between document chunks. It is a distinct `SubScene` projection rather than a feature embedded in Hypersurface. Graph structure is represented by `GraphDirectedCollection`, `GraphNode` and `GraphEdge`; visualization and interaction must not become the authoritative graph data model.
 
-Longer-term use cases include hierarchical document/page/paragraph/sentence relationships, semantic links, community structures, and layouts that help analysts discover structure without knowing keywords in advance. These are goals, not all verified end-user features.
+The viewer supports imported explicit graphs, graphs derived from embeddings/UMAP, and source-grounded semantic graphs constructed by Hyperdrive. Graphs may contain document structure, semantic relationships and/or algorithmically computed community structure; those interpretations are not interchangeable. The viewer must preserve graph provenance and stable domain identity independently of layout and scene geometry.
+
+Read the [Hyperdrive developer context](HYPERDRIVE_DEVELOPER_CONTEXT.md) for ingestion and extraction orchestration, and the [Hyperdrive roadmap](HYPERDRIVE_ROADMAP.md) for planned semantic quality work.
 
 ## 2. System architecture and important classes
 
@@ -23,7 +25,7 @@ Paths are relative to `src/main/java/edu/jhuapl/trinity/`; verify locations in t
 | `javafx/javafx3d/contextgraph/ContextGraphController.java` | Rendering layers, graph loading, background preparation, progressive attachment, style/material state, layout and coordinate updates |
 | `javafx/javafx3d/contextgraph/ContextGraphEdge3D.java` | Dedicated edge `MeshView`, shared unit-cylinder mesh, per-edge orientation/position/size |
 | `javafx/javafx3d/contextgraph/ContextGraphInteractionController.java` | Node/edge interaction event routing and graph-related analytical signals |
-| `javafx/components/panes/ContextGraphControlsPane.java` | Floating `LitPathPane` with Graph Layout, Graph Style and Display tabs |
+| `javafx/components/panes/ContextGraphControlsPane.java` | Floating `LitPathPane` with Projection, Communities, Graph Style, Exploration, Search and Relationships tabs |
 | `javafx/components/GraphStyleControlsView.java` | Node/edge global color, radius/width and opacity controls; `GraphEvent` synchronization |
 | `javafx/components/GraphControlsView.java` | Layout algorithm and parameter controls |
 | `data/graph/GraphDirectedCollection.java`, `GraphNode.java`, `GraphEdge.java` | Graph model and stable node/edge identities |
@@ -31,10 +33,13 @@ Paths are relative to `src/main/java/edu/jhuapl/trinity/`; verify locations in t
 | `utils/graph/GraphLayoutParams.java`, `GraphStyleParams.java` | Layout/style parameters |
 | `utils/graph/ForceFrLayout3D.java`, `GraphNetworkLayouts3D.java`, `GraphTopologyLayouts3D.java` | Layout computations |
 | `javafx/events/GraphEvent.java`, `CommandTerminalEvent.java` | Graph control and notification events |
-| `javafx/javafx3d/animated/AnimatedSphere.java` | Existing general-purpose interactive `Sphere` used by Context Graph nodes and other projections |
+| `javafx/javafx3d/contextgraph/ContextGraphNode3D.java` | Dedicated `MeshView` with shared unit-sphere geometry and per-node interaction state |
+| `data/graph/semantics/GraphSemanticCatalog.java`, `GraphSemanticValidator.java`, `GraphHierarchy.java`, `GraphEvidence.java` | Typed predicates, semantic validation, hierarchy traversal and evidence provenance |
+| `data/graph/construction/source/SourceSemanticGraphBuilder.java` | Deterministic source-grounded graph construction |
+| `javafx/javafx3d/animated/AnimatedSphere.java` | General-purpose interactive `Sphere` retained for other projections |
 | `javafx/javafx3d/Projections3DPane.java` | Separate projection with heavy `AnimatedSphere` use; compatibility-sensitive |
 
-`ContextGraphController` owns `graphLayer`, `nodeLayer`, `edgeLayer`, typed `nodeViews` and `edgeViews` registries, `layoutPositions`, `coordinateScale`, `styleParams`, and render/layout generation counters. Never use `Node.userData` for model-to-view mapping. A `ContextGraphNode3D` class is **planned**, not part of the last verified baseline.
+`ContextGraphController` owns `graphLayer`, `nodeLayer`, `edgeLayer`, typed `nodeViews` and `edgeViews` registries, `layoutPositions`, `coordinateScale`, `styleParams`, and render/layout generation counters. Never use `Node.userData` for model-to-view mapping. The dedicated `ContextGraphNode3D` class is implemented; maintain separate domain and view identities. The controller also owns topology, community/layout state, selection and relationship display state; inspect the current source before changing ownership.
 
 ## 3. Loading and rendering pipeline
 
@@ -54,30 +59,19 @@ The earlier restriction against Scale transforms was explicitly relaxed for soli
 
 **Mesh sharing and material sharing are separate choices.** Reusing one mesh does not require reusing one mutable material. Dynamic per-object coloration needs careful material ownership or a palette cache.
 
-### 3.2 Node rendering — current and planned
+### 3.2 Node rendering — implemented
 
-Current Context Graph nodes use `AnimatedSphere extends Sphere`, usually with hover animation disabled during graph construction. `AnimatedSphere` also supports selection, radius changes, hover `ScaleTransition`, and texture drag/drop. It is used extensively in `Projections3DPane`, where individual colors and labels can change at runtime.
+`ContextGraphNode3D extends MeshView implements Selectable3D` uses cached shared unit-sphere `TriangleMesh` geometry keyed by divisions, a local dimension `Scale`, and independent material and interaction state. Radius changes use the dedicated node size API, without mutating a shared mesh. Keep hover enlargement within 10% and preserve normal/selected/neighborhood styling. Shared geometry does not imply shared mutable material state.
 
-**Next agreed development plan:** introduce a dedicated `ContextGraphNode3D extends MeshView` using a shared unit-sphere `TriangleMesh`; benchmark it before changing `AnimatedSphere` or `Projections3DPane`. Preserve per-node size, position, color, opacity, hover and selection semantics. Context Graph hover enlargement should not exceed 10%. Do not assume shared-sphere optimization yields a large gain: the original 1,000 spheres already loaded quickly.
+`AnimatedSphere extends Sphere` remains important in other projections, including `Projections3DPane`. Its hover, radius, selection and texture APIs are not interchangeable with `MeshView`. Do not globally migrate it as a shortcut; a separate migration requires independent design approval and regression verification.
 
-## 4. Performance history and verified baseline
+## 4. Performance engineering and historical findings
 
-Reference dataset: **1,000 nodes and 6,024 edges** (~766,701-character graph JSON). Times below are measured on the user's test system; do not generalize to other machines or graph sizes.
+Controlled engineering experiments established that built-in cylinders incurred expensive initialization and UI stalls, while adaptive batch scheduling alone did not solve the underlying cost. Sharing unit-cylinder mesh geometry substantially improved progressive loading and responsiveness. The shared unit-sphere node approach is now implemented as well. Preserve fixed progressive attachment with a default of 100 edges per pulse unless new measurements justify a change.
 
-| Experiment | Observed outcome |
-|---|---|
-| 1,000 `AnimatedSphere` only | ~1 s |
-| ~6,000 JavaFX `Cylinder` only | ~10 s, UI freezes |
-| Single batch of cylinders | ~12.1 s total, ~11.069 s FX pulse gap; geometry preparation ~75 ms, attachment ~61 ms |
-| 50 cylinders/pulse | ~13.223 s, UI responsive but camera sluggish, max pulse gap ~145 ms |
-| Initial 12 ms adaptive estimator | ~10% edges in 10 s; rejected as infeasible |
-| AIMD adaptive with built-in cylinders | ~21.733 s, usually minimum 10 edges/pulse; rejected |
-| Shared unit-cylinder mesh, 50/pulse | **2.329 s** progressive completion; ~2.504 s to all callbacks |
-| Shared unit-cylinder mesh, **100/pulse** | **1.162 s** progressive completion; **1.376 s** to all callbacks; 61 batches |
+Retain the engineering method, not a machine-specific performance guarantee. Use reproducible synthetic graphs at multiple sizes; compare node-only, edge-only and full-graph loading, background geometry/layout preparation, FX attachment, pulse gaps, time to responsiveness, camera interaction and end-to-end completion. Distinguish background preparation and FX callbacks from native rendering/GPU timing. Measure selection, styling, layout and coordinate updates on large graphs, not just initial loading. Avoid arbitrary graph-size thresholds and unnecessary geometry rebuilds.
 
-The last 100/pulse run reported background geometry preparation 83.992 ms, edge preparation 66.843 ms, maximum batch attachment 1.788 ms, progressive-loader maximum pulse gap 32.648 ms, and separate pane-monitor maximum gap 92.191 ms. The two pulse monitors cover different windows; do not conflate them. This is the **last measured performance baseline**, not a guarantee for future changes.
-
-**Conclusion from controlled tests:** the decisive optimization was shared `TriangleMesh` geometry. Batch scheduling alone did not remove the cylinder initialization cost. Preserve the shared-mesh edge architecture and the fixed 100-edge progressive loader unless new measurements justify changes.
+The historic cylinder optimization measurements are not a current performance baseline; repeat them against the active checkout before asserting numerical improvements.
 
 ## 5. Camera and Fit Graph — verified behavior
 
@@ -89,49 +83,96 @@ Fit Graph computes the **displayed** graph bounds, including layout positions an
 
 ## 6. Controls, styling and state
 
-`ContextGraphControlsPane` is a floating `LitPathPane`, not a modal dialog or embedded control inside the SubScene. It exposes Graph Layout, Graph Style and Display tabs. The right-click context menu opens the controls and Content Navigator and provides Fit Graph.
+`ContextGraphControlsPane` is a floating `LitPathPane`, not a modal dialog or embedded control inside the SubScene. The accepted control organization is a six-tab layout (verify actual labels in the active checkout):
 
-- Display: show/hide nodes and edges; editable progressive edge batch spinner (default 100, range 1–1,000, increment 10); editable Coordinate Scale spinner (0.1–100.0, step 0.1, default 1.0); editable Fit Graph Percentage spinner (10–100%, step 1%, default 85%).
-- Graph Style: global node color/radius/opacity and edge color/width/opacity. Edge Width spinner minimum 0.25, increment 0.25. `GraphStyleControlsView` emits `GRAPH_STYLE_PARAMS_CHANGED`; controller receives and applies changes.
-- Graph Layout: layout kind and algorithm-specific parameters; expensive computation belongs on a worker, with FX-thread result application and generation protection.
+| Tab | Purpose |
+|---|---|
+| Projection | Coordinate projection, layout algorithm, projection actions and collapsed advanced layout/grid settings |
+| Communities | Community detection, resolution and optional community packing/context controls |
+| Graph Style | Node/edge style, display, coordinate scale, progressive batch size and Fit Graph percentage |
+| Exploration | Neighborhood highlighting, focus/isolation and related navigation actions |
+| Search | Find and Select Entity, optional focus on result |
+| Relationships | Relationship type visibility and edge disclosure/focused cross-links |
 
-**Important historical bug:** an earlier diagnostic `TEST_EDGE_MATERIAL` was applied to every edge during loading and style updates, preventing Edge Color and Edge Opacity controls from working. A correction was supplied, but per-edge coloration and opacity through all lifecycle paths are **not yet comprehensively verified**. Inspect the current controller for remaining diagnostic overrides before implementing new color features.
+Use existing right-click menus and floating overlays, not arbitrary embedded controls. Keep advanced settings collapsed where established; avoid adding unnecessary controls. Preserve editable numeric spinners and current compact layout. Defaults to preserve include edge attachment batch 100 (range 1–1,000), coordinate scale 1.0 (0.1–100.0), Fit Graph 85%, node radius and edge width minimum 0.25 where configured, and default label-based node/edge coloration. The accepted controller default edge opacity is 0.5; inspect actual controller and style-parameter initialization rather than assuming every generic style constructor uses that default.
 
-Opacity may use cached 1×1 self-illumination textures rather than ordinary diffuse alpha. Verify actual JavaFX rendering behavior rather than assuming both are equivalent. Changing a shared mutable `PhongMaterial` affects all views that reference it; use explicit per-object materials or well-defined shared palette ownership.
+Node and edge colors integrate with the Labels/Colors mechanism, including label/category visibility. Preserve global-versus-label styling, selection restoration and live style changes without rebuilding all geometry. `GraphStyleControlsView` emits `GRAPH_STYLE_PARAMS_CHANGED`. An earlier diagnostic material override prevented color and opacity controls from applying; do not reintroduce a global test material in production paths.
+
+For JavaFX 3D transparency, follow the established `SolidColorTexture`/illumination-map technique where applicable; `Node.setOpacity()` is not a reliable substitute for mesh material transparency. Preserve material ownership and verify actual rendering. Reference-grid opacity has known unresolved behavior; do not describe it as fixed. Reference artifacts should be subtle and configurable through existing advanced settings; do not proliferate controls.
 
 ## 7. Layout and graph data semantics
 
-The controller supports force-directed and network/hierarchy layout families, including FR, ForceAtlas, Kamada–Kawai, stress majorization, spectral, radial tree, layered hierarchy and hyperbolic hierarchy options. Validate exact availability and implementation in the current checkout. Some methods create topology/weight structures and compute coordinates asynchronously. Layout results are stored separately from the original node vectors in `layoutPositions`; the displayed coordinates apply `coordinateScale`.
+The controller supports Euclidean and hyperbolic projection/layout families, including force-directed, network, hierarchy and community-aware approaches. Validate exact algorithm availability against the current checkout. Layout computations run off the FX thread, with separate `layoutPositions`, generation protection and displayed coordinate scaling. Preserve original vectors and domain relationships; geometry is not authoritative graph state.
 
-`refreshEdges()` and `rebuildGraph()` historically contain distinct edge-construction paths with different radial divisions. Consolidation is a **proposed cleanup**, not a prerequisite for the next node optimization. `updateEdgeEndpoints()` historically performs repeated graph node-ID lookup; profile before replacing. Layout/coordinate changes may update thousands of edge transforms on the FX thread and should be benchmarked at larger sizes.
+**Hyperbolic baseline:** Classic Poincaré is the accepted default within hyperbolic projection. Preserve its behavior and keep experimental multilevel, relationship-aware or spectral community alternatives optional. Do not replace the default merely because another algorithm looks preferable on one dataset. A visible Poincaré boundary is not required by default. Community layouts may aid navigation but do not establish source-derived semantics.
 
-Graph-to-FeatureCollection adaptation should preserve stable node identity, source metadata and linked text/image content where supported. Do not store graph domain state in JavaFX nodes.
+### 7.1 Graph construction sources
 
-## 8. Interaction status and remaining recovery
+```mermaid
+flowchart TD
+    A[Imported graph JSON] --> D[GraphDirectedCollection]
+    B[Embedding or UMAP similarity graph] --> D
+    C[Hyperdrive source-grounded extraction] --> D
+    D --> E[ContextGraphController]
+    E --> F[Context Graph 3D]
+```
 
-Node/edge mouse transparency and geometry picking were disabled during performance recovery. `ContextGraphInteractionController` includes handlers for node/edge hover and click events, but do not infer that geometry dispatch is currently active. Remaining work includes re-enabling picking incrementally, node/edge hover, selection, Content Navigator updates, click inspection, and selection feedback, while benchmarking frame rate and initialization impact. Selection/hover state must preserve original per-object styling.
+| Source | Relationship interpretation |
+|---|---|
+| Explicit graph JSON | Relationships supplied by the graph producer; may use legacy import contracts. |
+| UMAP / embeddings | Computed similarity or fuzzy graph connections, not source-asserted facts; preserve source text/images and vector/projection provenance. |
+| Hyperdrive semantic extraction | Typed source-supported claims with evidence, canonical predicates and source hierarchy scopes. |
 
-Do not use `Node.userData` for picking. Use explicit typed registries and event handlers. Avoid rebuilding all geometry merely to change selection or color.
+The UMAP-to-Context-Graph workflow is available through the projection data actions when compatible data exists. Preserve availability/disabled-state behavior and source imagery/content links. Do not claim that a similarity link is a canonical factual predicate. When composing graphs, preserve IDs, evidence and source attribution without silently merging incompatible semantics.
 
-## 9. Agreed next four-phase development program
+### 7.2 Semantic predicate and hierarchy integration
 
-**Phase 1 — ContextGraphNode3D:** Design and implement a dedicated shared-unit-sphere `MeshView` class; keep `AnimatedSphere` unchanged. Integrate with `ContextGraphController` without changing edge rendering, camera, controls or layout behavior. Maintain individual size and interaction state. Avoid shared-mesh mutation after creation.
+The finite semantic catalog defines exactly twelve source-extractable predicates:
 
-**Phase 2 — Benchmark and regression:** Compare old and new node-only and full-graph loads; test 1,000 and 10,000+ nodes when available; measure preparation, FX attachment, pulse gaps, time to responsiveness, and camera FPS. Confirm `Projections3DPane` remains unaffected. Verify node sizes, coordinate scaling, layout updates, reloads, cancellation and Fit Graph.
+| Family | Canonical predicates | Visual family |
+|---|---|---|
+| Structural | `SUBCLASS_OF`, `INSTANCE_OF`, `PART_OF`, `LOCATED_IN` | Green |
+| Functional and contextual | `USES`, `OPERATED_BY`, `PARTICIPATES_IN`, `CONNECTED_TO` | Blue |
+| Dependencies and outcomes | `DEPENDS_ON`, `PRODUCES`, `AFFECTS`, `CAUSES` | Red |
 
-**Phase 3 — Per-object coloration:** Support independent node colors by label/category and edge colors by label/type, including runtime recoloring, global-vs-local precedence, opacity, selection restore, progressive attachment and layout changes. Test that recoloring one object never unintentionally recolors another. Compare per-object material allocation against cached palette materials with profiling. Do not assume label metadata fields without inspecting models.
+Only the first three structural predicates establish source-derived conceptual hierarchy links. `SUBCLASS_OF` points from narrower class to broader class; `INSTANCE_OF` from instance to class; `PART_OF` from component/member to whole. `LOCATED_IN` is contextual placement, not automatic hierarchy. `CONNECTED_TO` is symmetric. Do not infer hierarchy solely from edge color, node kind or spatial proximity. Do not dynamically create predicate types during extraction; legacy graph import has its own compatibility contract.
 
-**Phase 4 — Projections3DPane evaluation:** Inventory its `AnimatedSphere` and `Sphere` API usage, label/gradient coloring, material mutation, hover, selection, drag/drop and texture features. A `MeshView` is not drop-in compatible with `Sphere` typing or `setRadius()`. Consider a dedicated `ProjectionsNode3D` and explicit migration only after independent functional and performance verification and user approval. Do not globally replace `AnimatedSphere` as a shortcut.
+Use `GraphHierarchy`/semantic hierarchy indexes and explicit scoped typed links for hierarchy traversal. Support multiple parents and meaningful paths; a graph need not be a single tree. Distinguish source-derived taxonomy, classification and composition from algorithmic communities and source/document containment. Avoid silently collapsing overlapping scopes into an invented universal hierarchy. The semantic validator and builder have defined cycle-handling behavior; do not assume every imported or extracted graph is acyclic. Consult the predicate reference for enforced versus intended semantics.
 
-## 10. Additional backlog (not yet verified complete)
+### 7.3 Source-grounded construction and evidence
 
-- Restore picking/hover/click/Content Navigator interaction and meaningful edge inspection.
-- Verify style persistence through progressive loading, graph reloads, layout changes and resets.
-- Test larger graph workloads (e.g., 5k/20k, 10k/50k nodes/edges) and avoid arbitrary hard limits.
-- Review `refreshEdges()` reconstruction, material cache growth and coordinate update costs.
-- Validate hyperbolic 3D hierarchy behavior and navigation, layout cancellation, and optional transitions.
-- Explore graph community detection, centrality, semantic relationships and multiscale document hierarchy browsing as separate product initiatives.
-- For any MDS-based graph layout, reuse existing Trinity SuperMDS/metrics infrastructure rather than duplicating distance algorithms.
+Hyperdrive's existing extraction engine produces a final `GraphDirectedCollection` via deterministic `SourceSemanticGraphBuilder` and semantic validation, then publishes `GraphEvent.NEW_GRAPHDIRECTED_COLLECTION` and `ApplicationEvent.OPEN_CONTEXT_GRAPH`. The viewer consumes that result; it is not responsible for LLM extraction, semantic reconciliation or rewriting assertions. Preserve evidence IDs, source window/passage references, review flags and audit/provenance metadata. LLM-reported attribution is not independently verified evidence. Do not treat initial placement as a semantic claim or mark all retained edges verified.
+
+Read the detailed references before changing typed graph semantics or extraction integration:
+
+- [Current semantic pipeline developer guide](docs/semantic-extraction/Trinity-Current-Semantic-Pipeline-Developer-Guide.md)
+- [Semantic pipeline prompt mapping](docs/semantic-extraction/Trinity-Semantic-Pipeline-Prompt-Mapping.md)
+- [Semantic predicate design](docs/semantic-extraction/Trinity-Semantic-Predicate-Design.md)
+
+Graph-to-FeatureCollection adaptation must preserve stable node identity, source metadata and linked text/image content where supported. Layout or label changes must not mutate the underlying graph facts. Profile `refreshEdges()`, endpoint updates and layout/scale changes before introducing broader geometry rewrites.
+
+## 8. Interaction and semantic exploration — implemented baseline
+
+Node and edge picking, hover and selection are implemented. `ContextGraphInteractionController` reports graph events/status; picking/selection are coordinated by the pane/controller using typed view-to-model registries. Preserve hover-driven Content Navigator updates, click/selection feedback, background deselection and selection continuity across layout changes where supported by the current controller. Do not switch the navigator to click-only behavior or rely on `Node.userData`.
+
+The Search tab supports finding/selecting entities and optional focus. Neighborhood exploration supports graph-hop depth, highlight/dim/isolate behavior and selection callouts. Relationship display controls filter visible predicate/type labels and support focused cross-links. Preserve original node visibility in summarized relationship modes unless an explicit user filter hides nodes. Distinguish selected entities, community references and aggregate relationship visualizations from original graph model objects.
+
+Community exploration and alternate community-aware layouts are implemented. Prefer retaining original nodes and summarizing relationships rather than replacing source entities with arbitrary community centroids. Any experimental aggregate glyph paths must not be mistaken for extracted entities or authoritative hierarchy. Keep the accepted Classic Poincaré default. Source-derived conceptual hierarchy support in the graph model does not guarantee that every layout uses those scopes for spatial placement; evaluate each layout's actual inputs and preserve distinctions.
+
+## 9. Current development boundaries
+
+The earlier shared-node mesh, selection recovery, per-label coloration and community/navigation initiatives are no longer unimplemented proposals. Preserve the dedicated node/edge mesh architecture and established interactions. Continue regression verification of layout changes, visibility, progressive loading, camera fit, source content and selection. The current semantic extraction roadmap focuses on late identity reconciliation and final semantic review; the graph viewer should not become a second extraction engine or replace the existing builder.
+
+A dedicated Projections-specific mesh migration remains separate, not an approved automatic next step. Inventory `AnimatedSphere`/`Sphere` API usage, texture behavior, label/gradient coloring, selection and drag/drop before proposing any migration. Require independent approval and measured regression verification.
+
+## 10. Remaining backlog and known limitations
+
+- Verify style persistence through progressive loading, reload, layout changes and resets, including transparency/material ownership. Reference-grid opacity remains unresolved; do not reopen it without agreed scope.
+- Benchmark larger synthetic graphs, endpoint updates, material cache growth, and responsiveness; no arbitrary hard limits or historical speed guarantees.
+- Evaluate source-derived hierarchy placement and navigation separately from community clustering. Preserve alternate layouts and polyhierarchy semantics.
+- Preserve meaningful edge inspection and evidence provenance; improve review affordances only with an approved design. Do not infer that every evidence/semantic review diagnostic has a dedicated viewer control.
+- Resolve extraction identity fragmentation/conflation and post-enrichment review in the semantic pipeline (see roadmap), not by changing visual node labels alone.
+- For any MDS-based layout, reuse existing Trinity SuperMDS/metrics infrastructure rather than duplicating distance algorithms.
 
 ## 11. Contribution rules and threading
 
@@ -140,7 +181,7 @@ Do not use `Node.userData` for picking. Use explicit typed registries and event 
 - No `Node.userData` for model relationships. Maintain typed registries/maps.
 - Keep computational work and detached mesh preparation off the FX thread; scene attachment, controls and scene-graph mutations on the FX thread. A `Task` need not originate on the FX thread. Preserve progress animation and generation/cancellation checks.
 - Use the existing `GraphEvent`, `ApplicationEvent` and `CommandTerminalEvent` conventions. Use `LitPathPane` for substantial floating overlays, not ad hoc modal dialogs. Avoid inline CSS.
-- Do not introduce new dependencies or architectural rewrites without evidence and approval. Preserve working shared-cylinder mesh, progressive loader and camera behavior.
+- Do not introduce new dependencies or architectural rewrites without evidence and approval. Preserve working shared node/edge meshes, progressive loader and camera behavior. Do not introduce diagnostic filesystem writes or log source content/credentials. Follow root test-authorization rules.
 - Instrument using `System.nanoTime()` and existing `Utils.printTotalTime()` conventions; distinguish background preparation, FX attachment, pulse gaps and user-visible responsiveness. Pulse callback intervals are not direct GPU presentation timestamps.
 - Report what was actually built/tested; never equate source inspection with an integrated runtime test.
 
@@ -149,10 +190,10 @@ Do not use `Node.userData` for picking. Use explicit typed registries and event 
 1. Read root `AGENTS.md`, this document and the latest source files.
 2. Identify whether the change affects graph model, geometry, rendering, layout, camera, controls, or interactions.
 3. Confirm current APIs and data ownership, especially `AnimatedSphere` compatibility and per-object material behavior.
-4. Specify the smallest change that preserves the verified 100-edge shared-mesh baseline.
+4. Specify the smallest change that preserves the shared-mesh architecture and default 100-edge progressive loader.
 5. Plan FX-thread boundaries, cancellation/generation checks and timing measurements.
 6. Implement only the approved phase; do not silently modify `Projections3DPane` during Context Graph node work.
-7. Test rendering, styles, scaling, layout, camera, progress indicator, and graph reloads.
+7. Verify rendering, styles, scaling, layout, camera, progress, graph reloads and source/evidence links using authorized checks. Do not add or modify unit tests unless explicitly requested.
 8. Update this document when accepted architecture or measured baseline changes; put speculative initiatives in a roadmap rather than claiming they are implemented.
 
 **Source of truth:** current code and user runtime verification override older handoffs and historical generated files.

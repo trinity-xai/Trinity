@@ -12,8 +12,32 @@ public class ChatUsage {
     private Integer completion_tokens;
     private Integer prompt_tokens;
     private Integer total_tokens;
+    private CompletionTokensDetails completion_tokens_details;
+
+    /** Optional, backend-dependent breakdown. Null if the gateway omits it. */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CompletionTokensDetails {
+        private Integer reasoning_tokens;
+
+        public Integer getReasoning_tokens() {
+            return reasoning_tokens;
+        }
+
+        public void setReasoning_tokens(Integer reasoning_tokens) {
+            this.reasoning_tokens = reasoning_tokens;
+        }
+    }
 
     public ChatUsage() {
+    }
+
+    public CompletionTokensDetails getCompletion_tokens_details() {
+        return completion_tokens_details;
+    }
+
+    public void setCompletion_tokens_details(CompletionTokensDetails completion_tokens_details) {
+        this.completion_tokens_details = completion_tokens_details;
     }
 
     public Integer getCompletion_tokens() {

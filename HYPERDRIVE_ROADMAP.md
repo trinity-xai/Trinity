@@ -1,26 +1,26 @@
 # Hyperdrive Roadmap
 
-**Purpose:** Capture candidate improvements to Hyperdrive after the successful implementation of structured text extraction, topic discovery, topic summarization, centroid-based landmarks, and existing landmark similarity classification.
+**Purpose:** Track two complementary development programs: embedding/topic analysis and source-grounded semantic knowledge graph extraction.
 
-**Status:** Proposed roadmap, not a commitment that these features already exist. Priorities reflect expected analytical value and dependencies.
+**Status:** Implemented baselines and proposed work are identified separately. Track A preserves the existing topic-analysis priorities; Track B describes the current semantic extraction development focus. Priorities within one track do not automatically override the other.
 
 ---
 
-## 1. Current baseline
+## 1. Track A — Current embedding/topic baseline
 
-Hyperdrive now supports the following end-to-end workflow, verified by runtime testing on the current development dataset:
+Hyperdrive now supports the following end-to-end workflow, previously verified through interactive runtime use:
 
 1. Import text and structured JSON.
 2. Configure JSON field extraction through a reusable schema-mapping profile.
 3. Generate embeddings using managed text/image request workflows.
 4. Discover candidate topics by clustering original N-dimensional text embeddings.
 5. Inspect topic statistics, keywords, and representative passages.
-6. Use an LLM to generate a topic name and short description.
+6. Use an LLM to generate a topic name and short description (completion-budget limitations remain possible).
 7. Merge, edit, include, or exclude candidate topics.
 8. Generate landmark prototypes from selected cluster centroids.
 9. Use the existing distance-based classifier to assign text chunks to the nearest valid landmark.
 
-The roadmap below extends this working workflow. Future changes must preserve the accepted data-ingestion, batching, model-response, floating-overlay, event-decoupling, and landmark-similarity behavior.
+Sections 2–11 extend this working workflow. Future changes must preserve the accepted data-ingestion, batching, model-response, floating-overlay, event-decoupling, and landmark-similarity behavior.
 
 ## 2. Prioritization overview
 
@@ -36,7 +36,7 @@ The roadmap below extends this working workflow. Future changes must preserve th
 | P3 | Richer topic representation | Improve keywords and evidence-grounded summaries | Current c-TF-IDF-style keyword ranking and chat workflow |
 | Foundation | Persistent Topic Discovery Result model | Make experiments reproducible and support comparison/refinement | Needed by several P2/P3 items |
 
-Recommended sequencing: implement P1 classification reliability first, then topic quality diagnostics. Introduce persistence before building substantial experiment comparison or hierarchical workflows.
+Track A recommended sequencing: implement P1 classification reliability first, then topic quality diagnostics. Introduce persistence before building substantial experiment comparison or hierarchical workflows.
 
 ---
 
@@ -70,7 +70,7 @@ The existing classifier selects the nearest valid landmark. Even when every land
 - A record almost equally close to two landmarks is flagged as ambiguous when configured.
 - Existing nearest-landmark behavior remains available.
 - Reports show counts for classified, unclassified, ambiguous, skipped, and failed records.
-- Tests cover missing vectors, incompatible dimensions, invalid numeric values, ties, cancellations, and threshold boundaries.
+- Verification covers missing vectors, incompatible dimensions, invalid numeric values, ties, cancellations, and threshold boundaries; add unit tests only when explicitly requested.
 
 ---
 
@@ -191,7 +191,7 @@ A flat category list forces an analyst to choose between broad and narrow catego
 ### Proposed capabilities
 
 - Discover or create parent/child relationships among topics.
-- Support broader categories such as `Communications` with child topics such as `RF Interference`, `Link Degradation`, and `Protocol Failures`.
+- Support broader categories and narrower child topics; for example, a synthetic `Materials` topic with `Metals`, `Ceramics` and `Polymers` children.
 - Allow the analyst to select whether to generate landmarks at the parent level, child level, or a mixed level.
 - Show topic size and representative evidence at each level.
 - Support expanding and collapsing topic trees in the Review Topics overlay.
@@ -346,7 +346,7 @@ Every roadmap initiative should preserve these constraints:
 - Operate on original N-dimensional embeddings, not visualization projections.
 - Keep UI operations on the FX thread and heavy calculations in background tasks.
 - Preserve separate request batching/concurrency accounting for text and image workflows.
-- Keep typed Jackson POJO binding; avoid ad hoc response parsers.
+- Keep direct typed Jackson binding in `edu.jhuapl.trinity.data.messages.llm`; no manual tree traversal or per-record tree conversion. Separate binding and semantic validation.
 - Preserve record identity, source provenance, and correct response-to-input association.
 - Treat invalid vectors and mixed dimensions as validation failures, not as arbitrary distances.
 - Distinguish user-correctable model/configuration issues from service and programming errors.
@@ -356,22 +356,93 @@ Every roadmap initiative should preserve these constraints:
 - Use the bottom-left `CommandTerminalEvent` status line for singleton status changes, partial outcomes, asynchronous errors, and completion summaries.
 - Use a blocking Alert for preflight errors that require user correction before work can begin.
 - Aggregate skipped/failed record counts rather than showing one dialog per record.
-- Put detailed diagnostic information in SLF4J logs, avoiding unnecessary capture of prompts, documents, or model reasoning.
+- Put sanitized diagnostic counts, error categories and timings in SLF4J logs. Never log raw prompts, source passages, model responses, reasoning content, credentials or internal endpoints. Do not write diagnostic files or directories without explicit authorization.
 
 ### Verification
 
-- Add unit tests for pure calculation/parsing logic.
-- Include integration checks for the event flow and overlay lifecycle where a workflow spans multiple panes.
+- Do not add or modify unit tests unless explicitly requested. If requested, unit tests must contain no URLs of any kind and must not require network, REST, HTTP or external services.
+- Include authorized integration/runtime checks for the event flow and overlay lifecycle where a workflow spans multiple panes.
 - Test both valid and failure paths: blank/malformed content, unsupported model modality, malformed response, timeout, cancellation, stale responses, incompatible embeddings, and out-of-order request completion.
 - State clearly whether a deliverable received source inspection, unit/smoke testing, full build verification, or interactive runtime testing.
 - Use the latest user-supplied source tree as authoritative. Earlier ZIP snapshots may predate manually accepted corrections.
 
 ---
 
-## 13. Recommended next work item
+## 13. Track B — Source-grounded semantic graph extraction
 
-**Start with P1: Confidence-Aware Landmark Classification.**
+The current source-grounded pipeline is implemented through deterministic graph construction and publication, including typed Jackson response handling. Its current full enabled order is local extraction, initial identity reconciliation, document linking, semantic review, hierarchy enrichment, final graph construction and publication. Preparation and planning precede extraction. The implementation has completed runtime validation; this does not establish factual accuracy, exhaustive recall or universal reliability.
 
-It is the most direct extension of the now-verified Topic Discovery workflow. The first implementation should calculate and expose best-match distance and runner-up margin, identify ambiguous matches, and allow a configurable abstain/unclassified outcome while retaining existing nearest-landmark behavior as an option.
+Read the current technical references before implementation:
 
-Follow that with **Topic Quality Diagnostics**, so analysts can evaluate both the quality of discovered clusters and the reliability of labels assigned from generated landmarks.
+- [Current semantic pipeline developer guide](docs/semantic-extraction/Trinity-Current-Semantic-Pipeline-Developer-Guide.md)
+- [Semantic pipeline prompt mapping](docs/semantic-extraction/Trinity-Semantic-Pipeline-Prompt-Mapping.md)
+- [Semantic predicate design](docs/semantic-extraction/Trinity-Semantic-Predicate-Design.md)
+
+### 13.1 Milestone status
+
+| Milestone | Scope | Status |
+|---|---|---|
+| 1A | Review action contract, validation, audit and safe mutation | Complete |
+| 1B | Concurrent local extraction with managed request scheduling | Complete |
+| 1C | Phase/request-aware progress and cancellation | Complete |
+| 2A | Context-aware document linking | Complete |
+| 2B | Targeted hierarchy enrichment | Complete |
+| 2C | Context-aware review batching | Complete |
+| 2.1 | Source locators, window-only evidence and bounded enrichment syntax recovery | Complete |
+| Supplemental | Direct typed Jackson response binding and tolerant field handling | Complete |
+| 3A | Late context-aware identity reconciliation | Next; design pending approval |
+| 3B | Relocate and extend final semantic review | Proposed |
+| 4 | Later-phase concurrency and performance | Proposed; after semantic quality work |
+
+An additional local JSON retry proposal was not adopted. Do not assume it is present or required. No new graph builder is required for Milestone 3; the existing deterministic final construction phase is retained.
+
+### 13.2 Milestone 3A — Late identity reconciliation
+
+**Problem.** Initial alias reconciliation sees a bounded inventory before document linking and hierarchy enrichment introduce additional entities. Exact name/kind normalization can merge unrelated same-name identities or leave equivalent aliases fragmented. Both degrade topology and hierarchy interpretation.
+
+**Proposed work.** Design bounded candidate generation over the accumulated inventory, using source context, kinds, evidence and neighboring assertions. Separate explicit aliases from contextual homonyms; do not merge an organization and its product solely because they share a name. Preserve source-supported evidence and auditability. Remap relationship endpoints and deduplicate only after decisions are validated. Assess whether intermediate identity/mention structures retain sufficient context to split a conflated identity safely; do not invent unsupported partitions. Existing name/kind graph builder keys must not recombine identities distinguished by the approved design.
+
+**Design decisions required before implementation.** Confirm stable disambiguated identity representation and compatibility with serialized graphs, review claim IDs, aliases, evidence and the existing builder. Define supported reconciliation actions, typed response DTOs, external prompt contracts, bounded request scope, conflict resolution and failure behavior. Distinguish source-supported alias acceptance from a broader homonym-splitting design that still needs approval. Do not silently expand the scope or change graph contracts.
+
+**Acceptance criteria.** Explicit supported aliases can be resolved without conflating distinct entities; unresolved ambiguity is retained rather than guessed. Stable IDs, endpoint references, evidence, hierarchy scope and audit remain consistent after remapping. Later-phase identities are eligible for bounded review; cancellation/failure does not publish partial output. Verify using generic synthetic examples and authorized local/runtime comparisons without persisting private diagnostics.
+
+### 13.3 Milestone 3B — Final semantic review
+
+**Problem.** The current semantic review precedes enrichment, so enrichment claims receive deterministic validation but no subsequent LLM semantic review.
+
+**Proposed full enabled pipeline:**
+
+```mermaid
+flowchart TD
+    A[Concurrent local extraction] --> B[Initial identity reconciliation]
+    B --> C[Context-aware document linking]
+    C --> D[Targeted hierarchy enrichment]
+    D --> E[Late identity reconciliation]
+    E --> F[Final semantic review]
+    F --> G[Existing deterministic graph construction]
+```
+
+Reuse the existing review action contract, context selection and claim batching. Include enrichment-derived relationships and reconciled endpoints; preserve provenance and audit. Retain conservative action validation, `FLAG` as advisory and merge suggestions as non-mutating unless an approved identity mechanism handles them. Every eligible claim should be assigned to review; review coverage is not proof of factual accuracy.
+
+**Unresolved dependency:** enrichment currently uses exact retired-assertion keys from earlier review. Moving review after enrichment removes that earlier input. Decide explicitly whether to retain a targeted earlier review or replace the protection with an approved final-review design; do not merely reorder calls or claim the old protection still works unchanged. Reassess request volume and context budgets without dropping eligible claims silently.
+
+**Acceptance criteria.** Enrichment claims are included in final review, retired/removed assertions cannot reappear through later mutation, corrections and endpoint IDs remain valid, evidence/audit is preserved, and the existing final builder produces a structurally valid complete graph. No new predicate types or replacement graph builder.
+
+### 13.4 Milestone 4 — Extended concurrency
+
+After Milestone 3 semantics are established, identify independent linking, review, enrichment and reconciliation batches. Investigate immutable phase snapshots, deterministic merge barriers and conflict policies for dependent batches. Reuse existing request management, Services limits, pacing, timeout, progress and cancellation; no competing executor policy. Measure end-to-end duration, request counts, rejected records and result quality under equivalent inputs. Do not claim speedup solely from increasing in-flight requests or parallelize mutations that depend on earlier results.
+
+### 13.5 Cross-cutting semantic constraints
+
+- Keep exactly the fixed twelve canonical predicates; see the predicate reference for meaning and direction. Source-derived taxonomy/composition and algorithmic communities are not interchangeable.
+- Preserve typed Jackson contracts, strict malformed-JSON handling and per-record semantic validation. Keep prompts in external resources with existing fallback loading; do not hard-code new prompt strings or arbitrary output limits.
+- Preserve passage/window evidence attribution without claiming a quotation is verified when it is not. Preserve stable identity, review audit, and explicit graph export/publication boundaries.
+- Follow root `AGENTS.md` for authorization, tests, logging, file persistence and source-only delivery rules.
+
+---
+
+## 14. Recommended next work by track
+
+**Track B is the current development focus:** establish the Milestone 3A design against the authoritative checkout, obtain approval of identity/graph contracts, implement late reconciliation, then address Milestone 3B review ordering. Validate first on a small reproducible synthetic input, then on a larger authorized input using aggregate diagnostics and evidence/identity checks. Proceed to Milestone 4 only after semantic correctness and regression gates are satisfied.
+
+**Track A retains its prior priorities:** confidence-aware landmark classification followed by topic quality diagnostics, with persistence before substantial experiment comparison or hierarchical topic discovery. This is an independent backlog, not a prerequisite for semantic extraction work. Topic-summary completion budget handling remains a focused defect to verify separately; no resolution is assumed until the current source and runtime confirm it.

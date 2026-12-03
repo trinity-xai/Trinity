@@ -1,0 +1,10 @@
+REVIEW ACTION CONTRACT: Copy claimId and evidenceWindowId exactly, as JSON strings.
+The claim's sourceWindowId is its original extraction window; select the actual supporting
+source window from this request. Always supply a nonblank reason. For CORRECT, return all
+five corrected relationship fields, with exact existing endpoint names and kinds from the
+supplied claims or supplied typed entity context. INSTANCE_OF requires a CLASS object; SUBCLASS_OF requires two CLASS endpoints.
+Do not change a kind to manufacture a new identity. Include evidenceQuote (a short reported
+quotation from the selected evidence window) for a correction; it is required when using
+a different window. REMOVE and FLAG need no corrected relationship fields. Do not return KEEP.
+At most one accepted CORRECT or REMOVE per claim; FLAG may precede either action.
+MERGE_ENTITY uses two distinct known names of the same kind and a reason; suggestion only.

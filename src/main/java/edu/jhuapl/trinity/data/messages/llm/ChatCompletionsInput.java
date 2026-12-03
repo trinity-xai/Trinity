@@ -2,6 +2,7 @@ package edu.jhuapl.trinity.data.messages.llm;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import edu.jhuapl.trinity.utils.ResourceUtils;
 import javafx.scene.image.Image;
 
@@ -72,6 +73,7 @@ public class ChatCompletionsInput {
     //<editor-fold defaultstate="collapsed" desc="Payload Fields">
     private List<ChatMessage> messages;
     private String model;
+    private String reasoning_effort;
     private Double frequency_penalty;
     private LogitBias logit_bias;
     private Boolean logprobs;
@@ -252,6 +254,20 @@ public class ChatCompletionsInput {
      */
     public void setModel(String model) {
         this.model = model;
+    }
+
+    /**
+     * Optional, model-dependent provider parameter. A null value omits the
+     * field from the serialized request so other clients retain their defaults.
+     */
+    @JsonProperty("reasoning_effort")
+    public String getReasoning_effort() {
+        return reasoning_effort;
+    }
+
+    @JsonProperty("reasoning_effort")
+    public void setReasoning_effort(String reasoning_effort) {
+        this.reasoning_effort = reasoning_effort;
     }
 
     /**
