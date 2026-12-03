@@ -3,16 +3,16 @@
 **Purpose:** Provide human and AI-agent developers with a shared understanding of Hyperdrive's workflow, its accepted design decisions, and the constraints to preserve when extending it.
 
 **Project:** Trinity XAI — Java 25 / JavaFX application  
-**Subsystem:** Hyperdrive data ingestion, embeddings, topic discovery, landmark classification, and chat/vision service integration  
+**Subsystem:** Hyperdrive data ingestion, embeddings, topic discovery, landmark classification, source-grounded semantic graph extraction, and chat/vision service integration  
 **Document status:** Living development handoff. Update it when a workflow or architectural decision changes.
 
 ---
 
-## 1. Mission and scope
+## 1. Purpose and scope
 
-Hyperdrive turns user-provided content into high-dimensional `FeatureVector` data so analysts can explore, categorize, and classify content using Trinity's existing visualization and analysis infrastructure.
+Hyperdrive provides two complementary workflows over imported content: embedding-based analysis using high-dimensional `FeatureVector` data, and source-grounded semantic graph extraction using `GraphDirectedCollection`. They share ingestion and managed model services but have distinct domain models and analytical meanings.
 
-The intended workflow is not only "send content to an embedding endpoint." It includes:
+The embedding-based workflow is not only "send content to an embedding endpoint." It includes:
 
 1. Load and parse text or structured data.
 2. Define which source fields represent semantic content and which should remain metadata.
@@ -23,9 +23,11 @@ The intended workflow is not only "send content to an embedding endpoint." It in
 7. Use the existing distance-based landmark classifier to assign labels to source chunks.
 8. Inspect results and refine the analyst's categories or workflow.
 
+The semantic workflow extracts typed entities and source-supported relationships directly from source content; it does not require embeddings or UMAP coordinates as extraction input. See section 2.8 for its independent processing phases.
+
 Hyperdrive should preserve source identity and metadata wherever possible. It must not silently substitute raw or structurally noisy input when a configured extraction mapping fails.
 
-## 2. End-to-end workflow
+## 2. End-to-end workflows
 
 ### 2.1 Text ingestion and structured JSON extraction
 
@@ -47,7 +49,7 @@ A mapping profile separates three concepts:
 - **Label:** the value used as an initial human-readable record label, if configured.
 - **Metadata:** source properties retained for traceability and later inspection but not embedded unless explicitly selected.
 
-For the database-attribute example, an appropriate initial profile embeds `attribute_name`, `properties.definition`, and `properties.note`; metadata may include datatype, entity name, validation rule, source file, and source field. This is an example, not schema-specific logic that should be hardcoded in the parser.
+For a synthetic schema-mapping example, an appropriate initial profile embeds `attribute_name`, `properties.definition`, and `properties.note`; metadata may include datatype, entity name, validation rule, source file, and source field. This is an example, not schema-specific logic that should be hardcoded in the parser.
 
 If a Schema-Mapped profile has no embedding fields, fail visibly. If extraction yields no semantic text for a record, skip/report it rather than silently falling back to serialized JSON.
 
@@ -125,9 +127,9 @@ The current classifier always chooses the nearest valid landmark. A calibrated a
 
 ### 2.6 Chat, vision, and embedding REST integration
 
-Trinity uses Jackson `ObjectMapper` POJO binding for request/response JSON. Do not replace this with a custom manual response parser or generic `JsonNode` response layer without a strong, reviewed reason.
+Trinity uses Jackson `ObjectMapper` typed POJO binding for request/response JSON. All Jackson-annotated LLM DTOs belong in `edu.jhuapl.trinity.data.messages.llm`. Deserialize directly into known response classes; do not manually traverse `JsonNode` or convert individual tree records with `treeToValue`. Semantic extraction uses `SemanticResponseJackson` for tolerant field/record binding with strict JSON syntax and separate semantic validation.
 
-The Chat/Vision response model was extended based on a real Qwen response that included:
+The Chat/Vision response model supports response fields including:
 
 - `generation_parameters.stop` as nested arrays (observed shape: `[[""]]`),
 - `message.reasoning_content`,
@@ -135,7 +137,9 @@ The Chat/Vision response model was extended based on a real Qwen response that i
 
 The response model uses typed classes (including a typed `Stop` wrapper and `ChatUsage`) rather than blindly coercing the response into a string. The outgoing chat request's `stop` field is a separate request concern; do not change it merely because the response's `stop` representation differs.
 
-Topic summarization needs a sufficient completion budget for reasoning-capable models. Its configured output token allowance was increased to 1024 after the smaller budget produced an empty final content result. `reasoning_content` must not be substituted for the user-facing summary. Diagnostics should inspect finish reason, token usage, reasoning length, and final content presence without logging prompts, document passages, or reasoning text unnecessarily.
+Services supports configurable model selection, reasoning effort, batching, request pacing, timeout and authentication. `RestAccessLayer` applies optional bearer API-key and Portkey API-key headers from the configuration. Credential fields in the Services UI are masked, but masking is not encryption; the existing configuration-save behavior can persist credentials as plaintext. Do not commit populated credential configuration, expose credentials in logs or introduce provider-specific endpoints into documentation/tests. Check current persistence options before changing them.
+
+Reasoning effort is configurable at runtime. Completion budgets must accommodate both reasoning and visible output where the provider counts both. Semantic extraction does not impose an arbitrary hard-coded completion cap in its current request path. Topic summarization has historically used `input.setMax_tokens(1024)`; reasoning-capable models can exhaust that budget with `finish_reason=length` and no visible summary. The recommended removal of this hard-coded topic-summary cap is not confirmed applied. Verify the current checkout before treating it as fixed. Never substitute `reasoning_content` for the visible summary. Use finish reason, token counts, reasoning length and final content presence as safe diagnostics; do not log the actual content.
 
 Image embedding requests require an image-capable embedding model. A text-only model can return a gateway HTTP 502 that wraps an upstream HTTP 400 such as `is not a multimodal model`. This is a user/model selection issue: report a `CommandTerminalEvent` warning naming the selected model, rather than asserting the image encoder is broken. Other failures should remain errors with diagnostic details.
 
@@ -150,6 +154,50 @@ Use Trinity's existing `CommandTerminalEvent` patterns for the bottom-left singl
 Use JavaFX Alerts only for blocking preflight validation that needs user intervention before an operation can start. Do not present one modal alert per failed record. Aggregate partial exclusions and errors into one summary and log detailed diagnostics using SLF4J.
 
 Apply `dialogstyles.css` to actual JavaFX dialogs/Alerts where the codebase convention requires it. The floating JSON Schema Mapping and Topic Review views are `LitPathPane` overlays, not dialogs; do not convert them back to dialogs. Use existing overlay styles and lifecycle patterns.
+
+### 2.8 Source-grounded semantic knowledge graph extraction
+
+The semantic extraction workflow constructs a directed, typed graph from a snapshot of one imported source revision. It is separate from topic discovery and nearest-landmark classification. Multiple graphs may be composed through the existing graph model; do not imply that single-run extraction already performs unrestricted cross-document identity reconciliation.
+
+```mermaid
+flowchart TD
+    A[Source snapshot and window planning] --> B[Concurrent local extraction]
+    B --> C[Initial identity reconciliation]
+    C --> D[Context-aware document linking]
+    D --> E[Semantic review]
+    E --> F[Targeted hierarchy enrichment]
+    F --> G[Deterministic final graph construction]
+    G --> H[Graph publication and Context Graph 3D]
+```
+
+The diagram shows the implemented full enabled path; optional stages depend on extraction configuration. The current phase responsibilities are:
+
+| Phase | Responsibility |
+|---|---|
+| Source preparation | Preserve source identity/revision, ordered passages, overlapping source windows and evidence locators. |
+| Local extraction | Independent per-window typed entity/relationship requests using existing managed scheduling. Validate records, recover eligible missing endpoints and merge detached worker results in stable order. |
+| Initial identity reconciliation | Bounded catalog of mentions; accept only conservative, source-supported alias mappings. |
+| Document linking | Revisit each window with relevant typed identities, neighboring claims and bounded contextual excerpts. |
+| Semantic review | Partition current claims into contextual batches; validate `CORRECT`, `REMOVE`, `FLAG` and advisory `MERGE_ENTITY` actions before mutation; preserve audit and retired assertion keys. |
+| Hierarchy enrichment | Discover source-supported taxonomy, classification and composition; prevent exact retired assertions from being reintroduced. |
+| Final graph construction | Existing Java builder normalizes identities, consolidates assertions, generates stable IDs, links evidence, indexes hierarchy scopes, validates graph semantics and assigns initial coordinates. No LLM call. |
+| Publication | Publish the completed graph using `GraphEvent.NEW_GRAPHDIRECTED_COLLECTION` and `ApplicationEvent.OPEN_CONTEXT_GRAPH`; no partial graph publication on fatal failure or cancellation. Export is an explicit user action. |
+
+**Semantic contract.** The fixed versioned catalog contains exactly twelve canonical predicates in three families. Do not introduce dynamically generated predicate types. Only `SUBCLASS_OF`, `INSTANCE_OF` and `PART_OF` create source-derived hierarchy links. `LOCATED_IN` is structural but not a hierarchy relation. `CONNECTED_TO` is symmetric. The detailed predicate reference defines canonical directions, endpoint constraints and actual enforcement.
+
+**Evidence and response handling.** Distinguish independently matched quotations from LLM-reported passage or window attribution. Preserve evidence IDs, source revision, extraction window and available passage provenance; do not invent passage IDs or claim verified quotations without a match. Context-only excerpts do not authorize unsupported claims. Direct typed Jackson binding tolerates incompatible individual field/record shapes where possible, but malformed JSON is fatal; semantic record validation is separate. A nonempty discovery response with all records rejected fails the run. Local JSON retry is not implemented; enrichment has one bounded additional request on a JSON syntax failure. No hidden retries for transport failures, timeouts or cancellation. See the detailed guide for exact failure conditions and the hierarchy-cycle validation exception.
+
+**Scheduling and UI.** Local extraction is concurrent through the existing `BatchRequestManager` and `SemanticLocalBatchExecutor`; linking, review and enrichment remain sequential in the documented baseline. Track logical batches separately from physical attempts. Use `SemanticExtractionProgress` and the existing `KnowledgeGraphExtractionPane` progress indicator/result summary; maintain cancellation and worker/FX boundaries. Do not add a competing scheduler or checkpoint/diagnostic files.
+
+**Prompt contracts.** Use `Prompts` to load task templates and supplemental contracts from external `services/` files first, then bundled resources. The primary extraction, identity, linking, review and enrichment prompts map to three typed response DTOs; contracts are appended or prepended to requests rather than sent separately. See the prompt mapping for exact assembly. Keep future prompt changes in resources; the existing inline enrichment syntax-retry suffix is a known inconsistency, not a pattern to extend.
+
+Detailed implementation references (read before modifying this workflow):
+
+- [Current semantic pipeline developer guide](docs/semantic-extraction/Trinity-Current-Semantic-Pipeline-Developer-Guide.md)
+- [Semantic pipeline prompt mapping](docs/semantic-extraction/Trinity-Semantic-Pipeline-Prompt-Mapping.md)
+- [Semantic predicate design](docs/semantic-extraction/Trinity-Semantic-Predicate-Design.md)
+
+Late identity reconciliation, final review after enrichment and later-phase concurrency remain roadmap work. The current builder is already implemented; do not replace it as a prerequisite for those changes.
 
 ---
 
@@ -173,8 +221,16 @@ Paths below are relative to `src/main/java/edu/jhuapl/trinity/` unless stated ot
 | Overlay ownership | `javafx/AppAsyncManager.java` | Create, attach, close and manage floating panes |
 | Status line | `javafx/events/CommandTerminalEvent.java` | Success/warning/error status notifications |
 | Chat models | `data/messages/llm/*`, `messages/ChatCompletionCallback.java` | Typed Jackson POJOs and asynchronous response processing |
+| Semantic extraction orchestration | `data/graph/construction/source/SourceSemanticExtractionEngine.java` | Window requests, context selection, identity, review and enrichment |
+| Semantic extraction inputs | `data/graph/construction/source/KnowledgeGraphExtractionConfig.java`, `SourceDocumentSnapshot.java`, `SourceDocumentIdentity.java` | Immutable run configuration and source identity |
+| Semantic progress | `data/graph/construction/source/SemanticExtractionProgress.java`, `javafx/components/panes/KnowledgeGraphExtractionPane.java` | Phase/batch progress, diagnostics and extraction results |
+| Local request execution | `javafx/components/hyperdrive/SemanticLocalBatchExecutor.java` | Bridge to existing managed request scheduling |
+| Graph construction | `data/graph/construction/source/SourceSemanticGraphBuilder.java`, `SemanticGraphInitialLayout.java` | Stable graph materialization and initial placement |
+| Typed semantic responses | `data/messages/llm/SourceSemanticExtractionResponse.java`, `SourceSemanticIdentityResponse.java`, `SourceSemanticReviewResponse.java`, `SemanticResponseJackson.java` | Direct Jackson binding and response shapes |
+| Semantic graph model | `data/graph/semantics/GraphSemanticCatalog.java`, `GraphSemanticValidator.java`, `GraphEvidence.java`, `GraphHierarchy.java` | Predicate definitions, graph validation, evidence and hierarchy traversal |
+| REST configuration | `messages/RestAccessLayer.java` and Services controls | Model requests and optional authentication |
 
-The class names for the floating views reflect the refactor after the `src(4).zip` snapshot. That archive predates the final overlay conversion and manual import fixes, so **do not treat `src(4).zip` as a complete representation of the currently verified tree**. The latest user-provided source tree and manually accepted fixes are authoritative.
+The current checkout takes precedence over older snapshots. Verify actual class locations, method signatures and event payloads before implementation.
 
 ---
 
@@ -204,8 +260,10 @@ These rules are requirements for future Hyperdrive work.
 - **Avoid inner classes wherever possible.** Put reusable UI rows, mapping rows, event payloads, and domain models in separate top-level files unless there is a compelling, documented reason.
 - Prefer the project's existing Java style, explicit types, meaningful names, and minimal scope changes.
 - Don't add dependencies or new frameworks when Trinity already provides an applicable implementation.
-- Don't use ad hoc JSON parsing when a correct Jackson POJO mapping is possible.
+- Bind LLM JSON directly into typed Jackson DTOs in `edu.jhuapl.trinity.data.messages.llm`; no manual tree traversal or per-record tree conversion. Keep semantic validation separate from binding.
 - Keep request DTOs and response DTOs separate where wire schemas differ.
+- Externalize all new LLM prompts using the existing prompt loader; preserve external override precedence. Confirm request contracts and package placement before changing architecture.
+- Do not log source content, raw prompts/responses, reasoning text, internal endpoints or credentials. Do not create diagnostic files or directories without explicit authorization.
 
 ### 4.4 JavaFX UI conventions
 
@@ -229,12 +287,11 @@ These rules are requirements for future Hyperdrive work.
 
 ### 4.6 Testing and verification
 
-- Add pure Java tests for parser logic, keyword ranking, clustering-result handling, vector validation, and similarity math where practical.
-- Test exact-size chunk boundaries, empty content, malformed structured data, nested JSON field paths, mixed line endings, and missing mapping fields.
-- For asynchronous REST workflows, test success, HTTP error, connection failure, timeout, cancellation, malformed response, and out-of-order completion.
-- When a feature spans multiple panes, test the event contract and overlay lifecycle as well as the pure computation.
-- Verify the target runtime/build where possible. Never describe static inspection or an isolated smoke test as a full Trinity build/runtime test.
-- Deliver changes as source-only deltas against the latest user-supplied authoritative tree when requested. Include a manifest and clearly list deletions/replacements.
+- Do not add, modify or include unit tests unless explicitly requested. If requested, tests must contain no URLs of any kind and must not require REST, HTTP, network or external services.
+- For authorized verification, cover pure calculation/parsing boundaries, malformed structured content, missing mapping fields, semantic record validation and evidence identity.
+- Inspect asynchronous error, timeout, cancellation, malformed response and out-of-order completion paths. Verify event/overlay lifecycle where relevant using approved offline or interactive checks; do not introduce network-dependent tests.
+- Verify the target runtime/build where possible. Never describe static inspection or an isolated smoke check as a full Trinity build/runtime test.
+- Deliver source-only deltas against the latest authoritative tree when requested, with implementation notes and explicit replacements/deletions. Do not include tests or configuration changes unless requested.
 
 ---
 
@@ -247,13 +304,13 @@ The following have been reported as working by the user and should be preserved 
 - Text landmark similarity validation and stale/incomplete embedding handling.
 - Topic discovery using original embedding vectors and the existing clustering implementations.
 - Schema-mapped JSON field extraction, nested field selection, preview, profiles, labels, and metadata.
-- LLM topic summarization after increasing the summary completion budget.
+- LLM topic summarization workflow; the hard-coded completion budget remains a known limitation for reasoning-capable models.
 - Typed chat response model additions for nested `generation_parameters.stop`, `reasoning_content`, and token `usage`.
 - Image embedding test warning when the selected embedding model is not multimodal.
 - Floating-overlay approach for JSON Schema Mapping and Topic Review, with event-based decoupling.
-- Topic discovery and selected centroid landmark generation producing useful results for the user's tested dataset.
+- Topic discovery and selected centroid landmark generation producing centroid-derived landmarks without overwriting their vector representation.
 
-Some UI refactor changes were manually corrected by the user after earlier deltas (notably explicit static imports and extraction of `MappingRow` into its own class). Preserve those corrections. The last complete source archive may lag subsequent accepted patches; request/use the most recent source snapshot before any future implementation.
+The source-grounded extraction pipeline has completed runtime validation through final graph publication, including concurrent local extraction, initial alias reconciliation, context-aware linking and review, targeted enrichment, typed response binding, evidence attribution and final deterministic graph construction. This establishes successful execution, not exhaustive source recall or factual verification. API-key/Portkey configuration and Services reasoning-effort controls are present in the available implementation. Verify any subsequent changes against the checkout.
 
 ---
 
@@ -264,18 +321,23 @@ Some UI refactor changes were manually corrected by the user after earlier delta
 - Chat summaries are based on a small set of representative excerpts, not necessarily every cluster member.
 - Topic discovery results/experiments are not yet described as having durable, first-class persistence. Treat a persistent Topic Discovery Result model as a roadmap proposal until verified in the current tree.
 - Clustering method quality varies by data and parameters. Density-based methods may label points as noise; K-Means will still partition mixed semantic content if asked to produce a fixed number of groups.
-- Do not infer current UI/source behavior from a stale delta or source archive. Inspect the latest source tree first.
+- Initial alias reconciliation is bounded; later identities are not reviewed by that pass. Normalized name/kind grouping can fragment aliases or conflate contextual homonyms.
+- Enrichment follows semantic review; new enrichment claims receive programmatic validation but no subsequent LLM review. Moving review must preserve the retired-assertion protection or establish an approved replacement.
+- LLM-reported evidence attribution does not prove that quotations or claims are correct. Strict typed graph validation is not factual verification.
+- Linking, review and enrichment are sequential. No later-phase concurrency or checkpoint/resume is implemented in this baseline.
+- Topic-summary completion limits may terminate before visible output; the proposed correction must be checked in the current source.
+- Inspect the latest source tree first; do not infer current behavior from stale documentation.
 
 ---
 
 ## 7. Quick checklist before making a Hyperdrive change
 
-1. Identify the specific workflow stage: ingestion, embedding, discovery, review, landmark generation, classification, or reporting.
+1. Identify the specific workflow stage: ingestion, embedding, discovery, review, landmark generation, classification, semantic extraction, or reporting.
 2. Inspect the latest source tree and existing event/request/overlay conventions.
 3. Determine whether the change affects source data, embeddings, labels, or only display metadata.
 4. Preserve stable identity between source records, request items, embedding responses, and resulting FeatureVectors.
 5. Keep panes decoupled with events; keep algorithms out of UI classes.
 6. Use explicit imports and top-level classes; no wildcard imports.
 7. Decide how errors are surfaced: blocking Alert for invalid preflight, status-line summary for handled/partial outcomes, logs for diagnostic detail.
-8. Add focused tests, then run the full project build/runtime checks when the build tree is available.
+8. Run authorized build/runtime checks when available; do not add or modify unit tests unless explicitly requested.
 9. Report exactly what was changed and what was actually tested.
