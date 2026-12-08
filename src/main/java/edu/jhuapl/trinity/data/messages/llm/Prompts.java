@@ -127,6 +127,17 @@ public enum Prompts {
         return loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_IDENTITY_PROMPT_FILENAME);
     }
 
+    public static String loadKnowledgeGraphLateIdentityPrompt() throws IOException {
+        return loadKnowledgeGraphStagePrompt("knowledgeGraphLateIdentityPrompt.txt");
+    }
+
+    public static String insertKnowledgeGraphLateIdentityVariables(String template, String pairsJson) {
+        if (template == null || !template.contains("$CANDIDATE_PAIRS_JSON")) {
+            throw new IllegalArgumentException("Late identity prompt must contain $CANDIDATE_PAIRS_JSON");
+        }
+        return template.replace("$CANDIDATE_PAIRS_JSON", java.util.Objects.requireNonNull(pairsJson));
+    }
+
     public static String loadKnowledgeGraphLinkingPrompt() throws IOException {
         return loadKnowledgeGraphStagePrompt(KNOWLEDGE_GRAPH_LINKING_PROMPT_FILENAME);
     }

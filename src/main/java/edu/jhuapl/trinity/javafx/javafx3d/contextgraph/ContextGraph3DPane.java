@@ -59,14 +59,12 @@ import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
 import javafx.scene.PointLight;
 import org.fxyz3d.utils.CameraTransformer;
-import javafx.scene.input.ScrollEvent;
-import javafx.scene.input.KeyEvent;
-import javafx.scene.input.KeyCode;
 import javafx.geometry.Point3D;
 import javafx.scene.transform.NonInvertibleTransformException;
 
 /** Independent 3D graph viewport. Graph data remains in the shared graph model. */
 public class ContextGraph3DPane extends StackPane {
+    private static final boolean CG_TIMING = false;
     private static final Logger LOG = LoggerFactory.getLogger(ContextGraph3DPane.class);
     private final Group world = new Group();
     // Visual boundary of the computed Poincare chart, not a graph entity.
@@ -109,8 +107,6 @@ public class ContextGraph3DPane extends StackPane {
     private double anchorX;
     private double anchorY;
     private double dragDistance;
-    private String lastHoveredNodeId;
-    private GraphEdge lastHoveredEdge;
 
     private void exportCurrentGraphJson(Scene scene) {
         GraphDirectedCollection graph = graphController.getCurrentGraph();
@@ -393,7 +389,8 @@ public class ContextGraph3DPane extends StackPane {
         scene.addEventHandler(GraphEvent.NEW_GRAPHDIRECTED_COLLECTION, e -> {
             if (e.object instanceof edu.jhuapl.trinity.data.graph.GraphDirectedCollection graph) {
                 long eventStart = System.nanoTime();
-                System.out.printf("[CG-TIMING] graph event entered thread=%s%n", Thread.currentThread().getName());
+                if(CG_TIMING)
+                    System.out.printf("[CG-TIMING] graph event entered thread=%s%n", Thread.currentThread().getName());
                 clearSelectionCallouts();
                 evidenceInspector.close();
                 legacyAnalysis.setSelected(true);
@@ -405,7 +402,8 @@ public class ContextGraph3DPane extends StackPane {
                 updateSelectionCallouts();
                 long frameStart = System.nanoTime();
                 frameGraph(graph);
-                System.out.printf("[CG-TIMING] frameGraph %.3f ms; graph event total %.3f ms%n", (System.nanoTime()-frameStart)/1e6, (System.nanoTime()-eventStart)/1e6);
+                if(CG_TIMING)
+                    System.out.printf("[CG-TIMING] frameGraph %.3f ms; graph event total %.3f ms%n", (System.nanoTime()-frameStart)/1e6, (System.nanoTime()-eventStart)/1e6);
                 // Sample FX pulse callbacks for 15 seconds; these are NOT GPU presentation timestamps.
                 new javafx.animation.AnimationTimer() {
                     private long previousPulse = -1;
@@ -419,18 +417,21 @@ public class ContextGraph3DPane extends StackPane {
                             long gap = current - previousPulse;
                             if (gap > maxGapNanos) maxGapNanos = gap;
                             if (gap >= 250_000_000L) {
-                                System.out.printf("[CG-TIMING] FX pulse gap %.3f ms at elapsed %.3f ms%n",
+                                if(CG_TIMING)
+                                    System.out.printf("[CG-TIMING] FX pulse gap %.3f ms at elapsed %.3f ms%n",
                                     gap / 1e6, (current - eventStart) / 1e6);
                             }
                         }
                         previousPulse = current;
                         if (current >= nextReport) {
-                            System.out.printf("[CG-TIMING] FX pulse sample elapsed=%.3f ms pulses=%d maxGap=%.3f ms%n",
+                            if(CG_TIMING)
+                                System.out.printf("[CG-TIMING] FX pulse sample elapsed=%.3f ms pulses=%d maxGap=%.3f ms%n",
                                 (current - eventStart) / 1e6, pulseCount, maxGapNanos / 1e6);
                             nextReport = current + 1_000_000_000L;
                         }
                         if (current - eventStart >= 15_000_000_000L) {
-                            System.out.printf("[CG-TIMING] FX pulse sampling finished elapsed=%.3f ms pulses=%d maxGap=%.3f ms%n",
+                            if(CG_TIMING)
+                                System.out.printf("[CG-TIMING] FX pulse sampling finished elapsed=%.3f ms pulses=%d maxGap=%.3f ms%n",
                                 (current - eventStart) / 1e6, pulseCount, maxGapNanos / 1e6);
                             stop();
                         }
@@ -446,8 +447,6 @@ public class ContextGraph3DPane extends StackPane {
         clearSelectionCallouts();
         graphController.clearData();
         displayedProjectionMode = ContextGraphProjectionMode.EUCLIDEAN;
-        lastHoveredNodeId = null;
-        lastHoveredEdge = null;
         refreshSceneReferences();
     }
 
@@ -476,6 +475,9 @@ public class ContextGraph3DPane extends StackPane {
         double radius = graphController.getHyperbolicDisplayRadius();
         if (Double.isFinite(radius) && radius > 0.0)
             sceneReferences.setHyperbolicRadius(radius);
+        sceneReferences.getPoincareGrid().setRadialDistribution(
+            graphController.getProjectionMode().isHyperbolic()
+                ? graphController.getDisplayedRadialDistribution() : ContextGraphRadialDisplay.IDENTITY);
         refreshCartesianGridFromData();
         refreshPoincareBoundary();
     }

@@ -3,6 +3,7 @@ package edu.jhuapl.trinity.data.graph.construction.source;
 import edu.jhuapl.trinity.data.messages.llm.SemanticResponseJackson;
 import edu.jhuapl.trinity.data.messages.llm.SourceSemanticExtractionResponse;
 import edu.jhuapl.trinity.data.messages.llm.SourceSemanticIdentityResponse;
+import edu.jhuapl.trinity.data.messages.llm.SourceSemanticLateIdentityResponse;
 import edu.jhuapl.trinity.data.messages.llm.SourceSemanticReviewResponse;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.JsonParseException;
@@ -66,14 +67,15 @@ public final class SourceSemanticExtractionEngine {
         String respond(String prompt) throws Exception;
     }
 
-    /** Local work is scheduled by the caller's existing Services infrastructure. */
+    /** Independent phase batches are scheduled by the caller's existing Services infrastructure.
+     * Results must be returned in input order. The coordinator owns all aggregate mutations. */
     public interface LocalExecutor {
         <T> List<T> execute(List<Callable<T>> tasks, BooleanSupplier cancelled) throws Exception;
     }
     public static final class LocalRequestFailure extends Exception {
         private final int index;
         public LocalRequestFailure(int index, String status, Throwable cause) {
-            super("Local window w" + (index + 1) + " failed (" + status + ")"
+            super("Request job " + (index + 1) + " failed (" + status + ")"
                 + (cause == null ? "" : ": " + cause.getMessage()), cause);
             this.index = index;
         }
@@ -170,7 +172,14 @@ public final class SourceSemanticExtractionEngine {
         }
     }
 
-    /** Exact anchoring is retained only for conservative alias merging, not normal extraction. */
+    /** Verify an identity decision's source quote in the occurrence's actual window/passage. */
+    static List<SourceSemanticGraphBuilder.QuotePart> verifyLateIdentityQuote(Window window,
+            String passageId, String quote) {
+        AnchorResult matched = anchor(List.of(window), window.windowId(), passageId, quote);
+        return matched.match() == null ? List.of() : matched.match().parts();
+    }
+
+    /** Exact anchoring is retained for identity decisions, not normal extraction. */
     private record AnchorMatch(String quote, List<SourceSemanticGraphBuilder.QuotePart> parts) { }
     private record AnchorResult(AnchorMatch match, String rejectionReason, boolean whitespaceRecovered) {
         private static AnchorResult rejected(String reason) { return new AnchorResult(null, reason, false); }
@@ -191,11 +200,11 @@ public final class SourceSemanticExtractionEngine {
         int windows = planned.size();
         if (windows == 0) return 0;
         int count = windows;
-        if (config.documentWideAnalysis() && windows > 1) {
-            count += 1 + windows;
-        }
+        if (config.initialIdentityReconciliation() && windows > 1) count++;
+        if (config.documentLinking() && windows > 1) count += windows;
         if (config.semanticReview()) count += windows; // Estimate until claims have been extracted.
         if (config.hierarchyEnrichment()) count += windows;
+        if (config.lateIdentityReconciliation()) count += windows;
         return count;
     }
 
@@ -275,20 +284,39 @@ public final class SourceSemanticExtractionEngine {
             KnowledgeGraphExtractionConfig config, Responder responder,
             BooleanSupplier cancelled, Consumer<WindowProgress> onProgress,
             LocalExecutor localExecutor, Consumer<SemanticExtractionProgress.Snapshot> onRequestProgress) throws Exception {
+        return execute(source, model, config, responder, cancelled, onProgress, localExecutor,
+            onRequestProgress, null, null, null);
+    }
+
+    /** Optional input is a validated phase barrier; previous phases are never replayed. */
+    public static Result execute(SourceDocumentSnapshot source, String model,
+            KnowledgeGraphExtractionConfig selectedConfig, Responder responder,
+            BooleanSupplier cancelled, Consumer<WindowProgress> onProgress,
+            LocalExecutor localExecutor, Consumer<SemanticExtractionProgress.Snapshot> onRequestProgress,
+            SemanticExtractionCheckpoint input, Consumer<SemanticExtractionCheckpoint> onCheckpoint,
+            String reasoningEffort) throws Exception {
         Objects.requireNonNull(source, "source");
+        if (input != null) {
+            input.validateWindows();
+            if (!input.source().equals(source)) throw new IllegalArgumentException("Checkpoint source differs from selected source");
+        }
+        KnowledgeGraphExtractionConfig config = input == null ? selectedConfig : input.remaining(selectedConfig);
         if (model == null || model.isBlank()) throw new IllegalArgumentException("A chat model is required");
         Objects.requireNonNull(responder, "responder");
         Objects.requireNonNull(cancelled, "cancelled");
         Objects.requireNonNull(localExecutor, "localExecutor");
         List<List<Window>> planned = batches(source, config);
-        int phases = 1 + (config.documentWideAnalysis() && planned.size() > 1 ? 2 : 0)
+        int phases = (input == null ? 1 : 0) + (config.initialIdentityReconciliation() && planned.size() > 1 ? 1 : 0)
+            + (config.documentLinking() && planned.size() > 1 ? 1 : 0)
+            + (config.lateIdentityReconciliation() ? 1 : 0)
             + (config.semanticReview() ? 1 : 0) + (config.hierarchyEnrichment() ? 1 : 0);
-        SemanticExtractionProgress progress = new SemanticExtractionProgress(phases,
-            requestCount(source, config), onRequestProgress);
-        if (!config.semanticReview()) progress.setTotalPlanned(requestCount(source, config));
+        int estimate = requestCount(source, config) - (input == null ? 0 : planned.size());
+        SemanticExtractionProgress progress = new SemanticExtractionProgress(Math.max(1, phases),
+            estimate, onRequestProgress);
+        if (!config.semanticReview() && !config.lateIdentityReconciliation()) progress.setTotalPlanned(estimate);
         try {
             Result result = extractRun(source, model, config, responder, cancelled, onProgress,
-                localExecutor, progress, planned);
+                localExecutor, progress, planned, input, onCheckpoint, reasoningEffort);
             checkCancelled(cancelled);
             progress.finishRun();
             return result;
@@ -302,8 +330,10 @@ public final class SourceSemanticExtractionEngine {
     private static Result extractRun(SourceDocumentSnapshot source, String model,
             KnowledgeGraphExtractionConfig config, Responder responder, BooleanSupplier cancelled,
             Consumer<WindowProgress> onProgress, LocalExecutor localExecutor,
-            SemanticExtractionProgress progress, List<List<Window>> planned) throws Exception {
-        int total = requestCount(source, config);
+            SemanticExtractionProgress progress, List<List<Window>> planned,
+            SemanticExtractionCheckpoint input, Consumer<SemanticExtractionCheckpoint> onCheckpoint,
+            String reasoningEffort) throws Exception {
+        int total = requestCount(source, config) - (input == null ? 0 : planned.size());
         List<Window> allSourceWindows = planned.stream().map(batch -> batch.get(0)).toList();
         Map<String, Map<String, String>> precedingContext = precedingContext(source, allSourceWindows);
         List<Map<String, Object>> contextBatchSummaries = new ArrayList<>();
@@ -331,71 +361,79 @@ public final class SourceSemanticExtractionEngine {
         int enrichmentRequests = 0;
         int enrichmentClaims = 0;
         int enrichmentNewEntities = 0;
-        List<Map<String, Object>> semanticReviewAudit = new ArrayList<>();
+        List<Map<String, Object>> semanticReviewAudit = new ArrayList<>(input == null ? List.of() : input.reviewAudit());
+        int inheritedReviewAuditCount = semanticReviewAudit.size();
         List<Map<String, Object>> reviewRequestSummaries = new ArrayList<>();
-        Set<String> retiredReviewAssertions = new HashSet<>();
+        Set<String> retiredReviewAssertions = new HashSet<>(input == null ? Set.of() : input.retiredAssertions());
         Map<String, String> reviewCanonicalNames = new LinkedHashMap<>();
         int enrichmentRetiredAssertions = 0;
         Map<String, Integer> rejectionReasons = new java.util.LinkedHashMap<>();
-        List<SourceSemanticGraphBuilder.Mention> mentions = new ArrayList<>();
-        List<SourceSemanticGraphBuilder.Claim> claims = new ArrayList<>();
-
-        progress.begin("Local extraction", planned.stream().map(SourceSemanticExtractionEngine::batchId).toList());
-        List<Callable<Parsed>> localJobs = new ArrayList<>(planned.size());
-        // Freeze the local template once, avoiding a second in-memory copy of every rendered prompt.
-        String localTemplate = Prompts.loadKnowledgeGraphExtractionPrompt(false);
-        String locatorContract = Prompts.loadKnowledgeGraphLocatorContract();
-        for (List<Window> batch : planned) {
-            localJobs.add(() -> extractLocal(batch, localTemplate, locatorContract, precedingContext.getOrDefault(batch.get(0).windowId(), Map.of()), config, responder, cancelled, progress));
-        }
-        List<Parsed> localResults;
-        try {
-            localResults = localExecutor.execute(List.copyOf(localJobs), cancelled);
-        } catch (LocalRequestFailure failure) {
-            progress.failed(batchId(planned.get(failure.index())));
-            throw failure;
-        }
-        checkCancelled(cancelled);
-        for (int index = 0; index < planned.size(); index++) {
+        List<SourceSemanticGraphBuilder.Mention> mentions = new ArrayList<>(input == null ? List.of() : input.mentions());
+        List<SourceSemanticGraphBuilder.Claim> claims = new ArrayList<>(input == null ? List.of() : input.claims());
+        List<SourceSemanticGraphBuilder.SupportedAlias> verifiedAliases = input == null ? List.of() : input.aliases();
+        SemanticExtractionCheckpoint.Phase lastPhase = input == null ? SemanticExtractionCheckpoint.Phase.LOCAL : input.after();
+        if (input != null && onCheckpoint != null) onCheckpoint.accept(input);
+        if (input == null) {
+            progress.begin("Local extraction", planned.stream().map(SourceSemanticExtractionEngine::batchId).toList());
+            List<Callable<Parsed>> localJobs = new ArrayList<>(planned.size());
+            // Freeze the local template once, avoiding a second in-memory copy of every rendered prompt.
+            String localTemplate = Prompts.loadKnowledgeGraphExtractionPrompt(false);
+            String locatorContract = Prompts.loadKnowledgeGraphLocatorContract();
+            for (List<Window> batch : planned) {
+                localJobs.add(() -> extractLocal(batch, localTemplate, locatorContract, precedingContext.getOrDefault(batch.get(0).windowId(), Map.of()), config, responder, cancelled, progress));
+            }
+            List<Parsed> localResults;
+            try {
+                localResults = localExecutor.execute(List.copyOf(localJobs), cancelled);
+            } catch (LocalRequestFailure failure) {
+                progress.failed(batchId(planned.get(failure.index())));
+                throw failure;
+            }
             checkCancelled(cancelled);
-            Window window = planned.get(index).get(0);
-            Parsed parsed = localResults.get(index);
-            logPhaseCounts("LOCAL_EXTRACTION", window.windowId(),
-                config.maxEntities(), config.maxRelations(),
-                parsed.returnedEntities(), parsed.returnedRelations(),
-                parsed.mentions().size() - parsed.recoveredEndpointEntities(),
-                parsed.recoveredEndpointEntities(), parsed.claims().size(), parsed.rejectedRecords());
-            mentions.addAll(parsed.mentions());
-            claims.addAll(parsed.claims());
-            rejected += parsed.rejectedRecords();
-            whitespaceRecovered += parsed.whitespaceRecovered();
-            endpointEntitiesRecovered += parsed.recoveredEndpointEntities();
-            endpointKindsInferred += parsed.inferredEndpointKinds();
-            endpointKindsUnresolved += parsed.unresolvedEndpointKinds();
-            endpointKindConflicts += parsed.endpointKindConflicts();
-            parsed.rejectionReasons().forEach((key, count) -> rejectionReasons.merge(key, count, Integer::sum));
-            completed++;
-            logPhaseState("LOCAL_" + window.windowId(), mentions, claims, rejected);
-            if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
-                mentions.size(), claims.size(), rejected, whitespaceRecovered, "Local extraction"));
+            for (int index = 0; index < planned.size(); index++) {
+                checkCancelled(cancelled);
+                Window window = planned.get(index).get(0);
+                Parsed parsed = localResults.get(index);
+                logPhaseCounts("LOCAL_EXTRACTION", window.windowId(),
+                    config.maxEntities(), config.maxRelations(),
+                    parsed.returnedEntities(), parsed.returnedRelations(),
+                    parsed.mentions().size() - parsed.recoveredEndpointEntities(),
+                    parsed.recoveredEndpointEntities(), parsed.claims().size(), parsed.rejectedRecords());
+                mentions.addAll(parsed.mentions());
+                claims.addAll(parsed.claims());
+                rejected += parsed.rejectedRecords();
+                whitespaceRecovered += parsed.whitespaceRecovered();
+                endpointEntitiesRecovered += parsed.recoveredEndpointEntities();
+                endpointKindsInferred += parsed.inferredEndpointKinds();
+                endpointKindsUnresolved += parsed.unresolvedEndpointKinds();
+                endpointKindConflicts += parsed.endpointKindConflicts();
+                parsed.rejectionReasons().forEach((key, count) -> rejectionReasons.merge(key, count, Integer::sum));
+                completed++;
+                logPhaseState("LOCAL_" + window.windowId(), mentions, claims, rejected);
+                if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
+                    mentions.size(), claims.size(), rejected, whitespaceRecovered, "Local extraction"));
+            }
+            checkCancelled(cancelled);
+            KindReconciliation localReconciliation = reconcileOtherKinds(mentions, claims);
+            mentions = new ArrayList<>(localReconciliation.mentions());
+            claims = new ArrayList<>(localReconciliation.claims());
+            endpointKindsUpgraded += localReconciliation.namesUpgraded();
+            ClassificationReconciliation localClasses = normalizeClassificationKinds(mentions, claims);
+            mentions = new ArrayList<>(localClasses.mentions());
+            claims = new ArrayList<>(localClasses.claims());
+            classificationKindsCorrected += localClasses.kindsCorrected();
+            logPhaseState("POST_LOCAL_RECONCILIATION", mentions, claims, rejected);
+            progress.finishPhase();
+            lastPhase = SemanticExtractionCheckpoint.Phase.LOCAL;
+            if (onCheckpoint != null) onCheckpoint.accept(SemanticExtractionCheckpoint.capture(lastPhase,
+                source, config, allSourceWindows, mentions, claims, verifiedAliases, retiredReviewAssertions,
+                semanticReviewAudit, input, progress.runId(), model, reasoningEffort, completed, progress.retryAttempts(), rejected, LateSemanticIdentityResolution.EMPTY));
         }
-        checkCancelled(cancelled);
-        KindReconciliation localReconciliation = reconcileOtherKinds(mentions, claims);
-        mentions = new ArrayList<>(localReconciliation.mentions());
-        claims = new ArrayList<>(localReconciliation.claims());
-        endpointKindsUpgraded += localReconciliation.namesUpgraded();
-        ClassificationReconciliation localClasses = normalizeClassificationKinds(mentions, claims);
-        mentions = new ArrayList<>(localClasses.mentions());
-        claims = new ArrayList<>(localClasses.claims());
-        classificationKindsCorrected += localClasses.kindsCorrected();
-        logPhaseState("POST_LOCAL_RECONCILIATION", mentions, claims, rejected);
-        progress.finishPhase();
         int documentLinkClaims = 0;
         int documentHierarchyClaims = 0;
         int contextNamesOmitted = 0;
         int identityCatalogNamesOmitted = 0;
-        List<SourceSemanticGraphBuilder.SupportedAlias> verifiedAliases = List.of();
-        if (config.documentWideAnalysis() && planned.size() > 1) {
+        if (config.initialIdentityReconciliation() && planned.size() > 1) {
             List<Window> allWindows = planned.stream().map(batch -> batch.get(0)).toList();
             List<NamedEvidence> catalog = nameCatalog(mentions, claims, allWindows);
             // Identity suggestions are source-checked; uncertain aliases never merge nodes.
@@ -405,7 +443,23 @@ public final class SourceSemanticExtractionEngine {
             progress.begin("Entity reconciliation", List.of(identityBatch));
             IdentityPass identity = resolveIdentities(catalog, allWindows,
                 prompt -> request(progress, identityBatch, responder, prompt, cancelled), cancelled);
-            verifiedAliases = identity.aliases();
+            // Imported verified aliases are retained. Do not replace or chain them.
+            List<SourceSemanticGraphBuilder.SupportedAlias> combinedAliases = new ArrayList<>(verifiedAliases);
+            Set<String> priorAliasKeys = new HashSet<>();
+            Set<String> priorCanonicalKeys = new HashSet<>();
+            for (var a : verifiedAliases) {
+                priorAliasKeys.add(SourceSemanticGraphBuilder.nameKey(a.alias(), a.kind()));
+                priorCanonicalKeys.add(SourceSemanticGraphBuilder.nameKey(a.canonical(), a.kind()));
+            }
+            for (var a : identity.aliases()) {
+                String ak = SourceSemanticGraphBuilder.nameKey(a.alias(), a.kind());
+                String ck = SourceSemanticGraphBuilder.nameKey(a.canonical(), a.kind());
+                if (priorAliasKeys.contains(ak) || priorAliasKeys.contains(ck) || priorCanonicalKeys.contains(ak)) {
+                    rejectionReasons.merge("identity: conflicts with inherited alias", 1, Integer::sum);
+                    rejected++;
+                } else { combinedAliases.add(a); priorAliasKeys.add(ak); priorCanonicalKeys.add(ck); }
+            }
+            verifiedAliases = List.copyOf(combinedAliases);
             identity.rejections().forEach((key, count) -> rejectionReasons.merge(key, count, Integer::sum));
             rejected += identity.rejections().values().stream().mapToInt(Integer::intValue).sum();
             completed++;
@@ -417,6 +471,17 @@ public final class SourceSemanticExtractionEngine {
 
             progress.validated(identityBatch);
             progress.finishPhase();
+            identityCatalogNamesOmitted = Math.max(0, catalog.size() - MAX_GLOBAL_CONTEXT_ENTITIES);
+            lastPhase = SemanticExtractionCheckpoint.Phase.INITIAL_IDENTITY;
+            if (onCheckpoint != null) onCheckpoint.accept(SemanticExtractionCheckpoint.capture(lastPhase,
+                source, config, allSourceWindows, mentions, claims, verifiedAliases, retiredReviewAssertions,
+                semanticReviewAudit, input, progress.runId(), model, reasoningEffort, completed, progress.retryAttempts(), rejected, LateSemanticIdentityResolution.EMPTY));
+        }
+        for (var alias : verifiedAliases) reviewCanonicalNames.put(
+            SourceSemanticGraphBuilder.nameKey(alias.alias(), alias.kind()), alias.canonical());
+        if (config.documentLinking() && planned.size() > 1) {
+            List<Window> allWindows = allSourceWindows;
+            List<NamedEvidence> catalog = nameCatalog(mentions, claims, allWindows);
             Map<String, String> canonical = new LinkedHashMap<>();
             for (var alias : verifiedAliases) {
                 canonical.put(SourceSemanticGraphBuilder.nameKey(alias.alias(), alias.kind()),
@@ -433,34 +498,29 @@ public final class SourceSemanticExtractionEngine {
             }
             // Each primary window receives its own targeted catalog/neighborhood.
             // All windows are visited, even when local extraction found no claims there.
-            identityCatalogNamesOmitted = Math.max(0, catalog.size() - MAX_GLOBAL_CONTEXT_ENTITIES);
             Set<String> initialCatalogKeys = new HashSet<>(globalCatalog.keySet());
             Set<String> suppliedLinkKeys = new HashSet<>();
             progress.begin("Document linking", allWindows.stream().map(Window::windowId).toList());
+            // Phase barrier: every discovery request sees the same prior-phase inventory.
+            List<SourceSemanticGraphBuilder.Mention> frozenMentions = List.copyOf(mentions);
+            List<SourceSemanticGraphBuilder.Claim> frozenClaims = List.copyOf(claims);
+            Map<String, String> frozenNames = Map.copyOf(canonical);
+            List<Callable<DiscoveryResult>> jobs = new ArrayList<>();
             for (Window primary : allWindows) {
+                jobs.add(() -> discoverBatch(List.of(primary), allSourceWindows, frozenMentions,
+                    frozenClaims, frozenNames, precedingContext, config, responder, cancelled, progress, false));
+            }
+            List<DiscoveryResult> results = executePhase(localExecutor, jobs,
+                allWindows.stream().map(Window::windowId).toList(), "Document linking", cancelled, progress);
+            for (DiscoveryResult result : results) {
                 checkCancelled(cancelled);
-                List<Window> group = List.of(primary);
-                BatchContext context = batchContext(primary, allSourceWindows, mentions, claims,
-                    List.of(), canonical, precedingContext);
+                List<Window> group = result.windows();
+                Window primary = group.get(0);
+                BatchContext context = result.context();
                 for (var entity : context.entities()) suppliedLinkKeys.add(SourceSemanticGraphBuilder.nameKey(
                     (String) entity.get("name"), (String) entity.get("kind")));
-                String prompt = linkingPrompt(group, context, config);
-                contextBatchSummaries.add(contextSummary("DOCUMENT_LINKING", primary.windowId(), context, prompt.length(), 0, group));
-                logPhaseStart("DOCUMENT_LINKING", group);
-                String response = request(progress, batchId(group), responder, prompt, cancelled);
-                checkCancelled(cancelled);
-                Parsed linked;
-                try {
-                    linked = parseBatch(response, group, mentions, claims,
-                        Math.max(config.maxEntities(),
-                            LINKING_ENDPOINTS_PER_RELATION * config.maxRelations()),
-                        config.maxRelations(), true);
-                } catch (JsonProcessingException | IllegalArgumentException malformed) {
-                    String detail = responseContractDiagnostic(malformed);
-                    throw new IllegalStateException("Document-wide relationship discovery failed in "
-                        + group.get(0).windowId() + ": " + detail
-                        + "; no partial graph was published", malformed);
-                }
+                contextBatchSummaries.add(contextSummary("DOCUMENT_LINKING", primary.windowId(), context, result.promptChars(), 0, group));
+                Parsed linked = result.parsed();
                 logPhaseCounts("DOCUMENT_LINKING", group.get(0).windowId(),
                     Math.max(config.maxEntities(), LINKING_ENDPOINTS_PER_RELATION * config.maxRelations()),
                     config.maxRelations(), linked.returnedEntities(), linked.returnedRelations(),
@@ -480,13 +540,14 @@ public final class SourceSemanticExtractionEngine {
                         SourceSemanticGraphBuilder.nameKey(claim.subject(), claim.subjectKind()), claim.subject());
                     String object = canonical.getOrDefault(
                         SourceSemanticGraphBuilder.nameKey(claim.object(), claim.objectKind()), claim.object());
-                    if (subject.equalsIgnoreCase(object) && claim.subjectKind().equals(claim.objectKind())) {
+                    if (!config.lateIdentityReconciliation() && subject.equalsIgnoreCase(object) && claim.subjectKind().equals(claim.objectKind())) {
                         reject(rejectionReasons, "document-linking: self relationship");
                         rejected++;
                         continue;
                     }
                     SourceSemanticGraphBuilder.Claim accepted = new SourceSemanticGraphBuilder.Claim(
-                        subject, claim.subjectKind(), claim.predicate(), object, claim.objectKind(),
+                        config.lateIdentityReconciliation() ? claim.subject() : subject, claim.subjectKind(), claim.predicate(),
+                        config.lateIdentityReconciliation() ? claim.object() : object, claim.objectKind(),
                         claim.passageId(), claim.quote(), claim.offsetWithinPassage(),
                         claim.quoteParts(), "DOCUMENT_LINKING", claim.sourceWindowId());
                     claims.add(accepted);
@@ -504,7 +565,7 @@ public final class SourceSemanticExtractionEngine {
                         SourceSemanticGraphBuilder.nameKey(mention.name(), mention.kind()), mention.name());
                     String key = SourceSemanticGraphBuilder.nameKey(selected, mention.kind());
                     if (!linkedEndpointKeys.contains(key)) continue;
-                    mentions.add(new SourceSemanticGraphBuilder.Mention(selected, mention.kind(),
+                    mentions.add(new SourceSemanticGraphBuilder.Mention(config.lateIdentityReconciliation() ? mention.name() : selected, mention.kind(),
                         mention.passageId(), mention.quote(), mention.offsetWithinPassage(), mention.quoteParts(), mention.sourceWindowId()));
                     if (!globalCatalog.containsKey(key)) {
                         globalCatalog.put(key, new NamedEvidence(selected, mention.kind(),
@@ -517,11 +578,14 @@ public final class SourceSemanticExtractionEngine {
                 if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
                     mentions.size(), claims.size(), rejected, whitespaceRecovered,
                     "Relationship and hierarchy discovery"));
-                progress.validated(batchId(group));
             }
             initialCatalogKeys.removeAll(suppliedLinkKeys);
             contextNamesOmitted = initialCatalogKeys.size();
             progress.finishPhase();
+            lastPhase = SemanticExtractionCheckpoint.Phase.LINKING;
+            if (onCheckpoint != null) onCheckpoint.accept(SemanticExtractionCheckpoint.capture(lastPhase,
+                source, config, allSourceWindows, mentions, claims, verifiedAliases, retiredReviewAssertions,
+                semanticReviewAudit, input, progress.runId(), model, reasoningEffort, completed, progress.retryAttempts(), rejected, LateSemanticIdentityResolution.EMPTY));
         }
         checkCancelled(cancelled);
         // A correction phase works against stable claim IDs and source windows,
@@ -540,29 +604,29 @@ public final class SourceSemanticExtractionEngine {
             reviewClaimsEligible = reviewClaims.size();
             List<ReviewBatch> reviewBatches = reviewBatches(windows, reviewClaims);
             total = total - windows.size() + reviewBatches.size();
-            progress.setTotalPlanned(total);
+            progress.setTotalPlanned(total, !config.lateIdentityReconciliation());
             progress.begin("Semantic review", reviewBatches.stream().map(ReviewBatch::id).toList());
+            List<SourceSemanticGraphBuilder.Mention> frozenMentions = List.copyOf(mentions);
+            List<SourceSemanticGraphBuilder.Claim> frozenClaims = List.copyOf(reviewClaims.values());
+            Map<String, String> frozenNames = Map.copyOf(reviewCanonicalNames);
+            List<Callable<ReviewWorkResult>> jobs = new ArrayList<>();
             for (ReviewBatch batch : reviewBatches) {
+                jobs.add(() -> reviewBatch(batch, allSourceWindows, frozenMentions, frozenClaims,
+                    frozenNames, precedingContext, responder, cancelled, progress));
+            }
+            List<ReviewWorkResult> results = executePhase(localExecutor, jobs,
+                reviewBatches.stream().map(ReviewBatch::id).toList(), "Semantic review", cancelled, progress);
+            for (ReviewWorkResult result : results) {
                 checkCancelled(cancelled);
+                ReviewBatch batch = result.batch();
                 List<Window> group = batch.windows();
                 Map<String, SourceSemanticGraphBuilder.Claim> selected = batch.claims();
                 reviewClaimsAssigned += selected.size();
-                BatchContext context = batchContext(group.get(0), allSourceWindows, mentions,
-                    new ArrayList<>(reviewClaims.values()), selected.values(), reviewCanonicalNames, precedingContext);
-                String prompt = reviewPrompt(group, selected, context);
-                contextBatchSummaries.add(contextSummary("SEMANTIC_REVIEW", batch.id(), context, prompt.length(), selected.size(), group));
-                logPhaseStart("SEMANTIC_REVIEW", group);
-                String response = request(progress, batch.id(), responder, prompt, cancelled);
-                checkCancelled(cancelled);
-                ReviewDelta change;
-                try {
-                    change = applyReview(response, group, selected, reviewClaims,
-                        mentions, semanticReviewAudit, retiredReviewAssertions, reviewCanonicalNames, progress.runId(), batch.id(), context);
-                } catch (JsonProcessingException | IllegalArgumentException malformed) {
-                    throw new IllegalStateException("Semantic review failed in "
-                        + group.get(0).windowId() + " (" + responseContractDiagnostic(malformed)
-                        + "); no partial graph was published", malformed);
-                }
+                contextBatchSummaries.add(contextSummary("SEMANTIC_REVIEW", batch.id(), result.context(), result.promptChars(), selected.size(), group));
+                // Disjoint claim IDs; endpoint eligibility is evaluated against the frozen inventory.
+                ReviewDelta change = applyReview(result.actions(), group, selected, reviewClaims,
+                    frozenMentions, frozenClaims, semanticReviewAudit, retiredReviewAssertions,
+                    reviewCanonicalNames, progress.runId(), batch.id(), result.context());
                 reviewRequests++;
                 reviewCorrections += change.corrected();
                 reviewRemovals += change.removed();
@@ -589,51 +653,56 @@ public final class SourceSemanticExtractionEngine {
                 if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
                     mentions.size(), reviewClaims.size(), rejected, whitespaceRecovered,
                     "Semantic graph review"));
-                progress.validated(batch.id());
             }
             progress.finishPhase();
             reviewClaimsOmitted = Math.max(0, reviewClaimsEligible - reviewClaimsAssigned);
             if (reviewClaimsOmitted != 0) throw new IllegalStateException("Incomplete semantic review assignment");
             claims = new ArrayList<>(reviewClaims.values());
             logPhaseState("POST_SEMANTIC_REVIEW", mentions, claims, rejected);
+            lastPhase = SemanticExtractionCheckpoint.Phase.REVIEW;
+            if (onCheckpoint != null) onCheckpoint.accept(SemanticExtractionCheckpoint.capture(lastPhase,
+                source, config, allSourceWindows, mentions, claims, verifiedAliases, retiredReviewAssertions,
+                semanticReviewAudit, input, progress.runId(), model, reasoningEffort, completed, progress.retryAttempts(), rejected, LateSemanticIdentityResolution.EMPTY));
         }
         checkCancelled(cancelled);
         if (config.hierarchyEnrichment()) {
             List<Window> allWindows = planned.stream().map(batch -> batch.get(0)).toList();
             List<List<Window>> groups = allWindows.stream().map(List::of).toList();
             progress.begin("Hierarchy enrichment", groups.stream().map(SourceSemanticExtractionEngine::batchId).toList());
+            List<SourceSemanticGraphBuilder.Mention> frozenMentions = List.copyOf(mentions);
+            List<SourceSemanticGraphBuilder.Claim> frozenClaims = List.copyOf(claims);
+            Map<String, String> frozenNames = Map.copyOf(reviewCanonicalNames);
+            List<Callable<DiscoveryResult>> jobs = new ArrayList<>();
             for (List<Window> windows : groups) {
+                jobs.add(() -> discoverBatch(windows, allSourceWindows, frozenMentions, frozenClaims,
+                    frozenNames, precedingContext, config, responder, cancelled, progress, true));
+            }
+            List<DiscoveryResult> results = new ArrayList<>(executePhase(localExecutor, jobs,
+                groups.stream().map(SourceSemanticExtractionEngine::batchId).toList(),
+                "Hierarchy enrichment", cancelled, progress));
+            // Retry only syntax-failed batches. A second scheduler wave gives every retry its
+            // own normal network timeout/pacing slot (not the remainder of the first job timeout).
+            List<Integer> retryIndices = new ArrayList<>();
+            List<Callable<DiscoveryResult>> retryJobs = new ArrayList<>();
+            List<String> retryIds = new ArrayList<>();
+            for (int i = 0; i < results.size(); i++) {
+                DiscoveryResult result = results.get(i);
+                if (result.retryPrompt() == null) continue;
+                String id = batchId(result.windows());
+                progress.retry(id);
+                retryIndices.add(i);
+                retryIds.add(id);
+                retryJobs.add(() -> retryEnrichment(result, frozenMentions, frozenClaims,
+                    config, responder, cancelled, progress));
+            }
+            List<DiscoveryResult> retried = executePhase(localExecutor, retryJobs, retryIds,
+                "Hierarchy enrichment JSON retry", cancelled, progress);
+            for (int i = 0; i < retried.size(); i++) results.set(retryIndices.get(i), retried.get(i));
+            for (DiscoveryResult result : results) {
                 checkCancelled(cancelled);
-                logPhaseStart("HIERARCHY_ENRICHMENT", windows);
-                BatchContext context = batchContext(windows.get(0), allSourceWindows, mentions, claims,
-                    List.of(), reviewCanonicalNames, precedingContext);
-                String prompt = enrichmentPrompt(windows, context, config);
-                contextBatchSummaries.add(contextSummary("HIERARCHY_ENRICHMENT", batchId(windows), context, prompt.length(), 0, windows));
-                String response = request(progress, batchId(windows), responder, prompt, cancelled);
-                checkCancelled(cancelled);
-                Parsed enriched;
-                try {
-                    try {
-                        enriched = parseBatch(response, windows, mentions, claims,
-                            Math.max(config.maxEntities(), LINKING_ENDPOINTS_PER_RELATION * config.maxRelations()),
-                            config.maxRelations(), true);
-                    } catch (JsonParseException syntax) {
-                        checkCancelled(cancelled);
-                        // Explicit, bounded retry of this logical batch only; no aggregate mutation yet.
-                        LOG.warn("Semantic enrichment JSON RETRY batch={} diagnostic={} maxAdditionalAttempts=1",
-                            batchId(windows), responseContractDiagnostic(syntax));
-                        progress.retry(batchId(windows));
-                        String retryResponse = request(progress, batchId(windows), responder,
-                            prompt + "\nJSON FORMAT RETRY: Return one complete valid JSON object only. Escape quotation marks, backslashes and line breaks inside strings. No trailing commas or commentary. Keep supporting quotations short. Preserve all supported records.", cancelled);
-                        enriched = parseBatch(retryResponse, windows, mentions, claims,
-                            Math.max(config.maxEntities(), LINKING_ENDPOINTS_PER_RELATION * config.maxRelations()),
-                            config.maxRelations(), true);
-                    }
-                } catch (JsonProcessingException | IllegalArgumentException malformed) {
-                    throw new IllegalStateException("Semantic hierarchy enrichment failed in "
-                        + windows.get(0).windowId() + " (" + responseContractDiagnostic(malformed)
-                        + "); no partial graph was published", malformed);
-                }
+                List<Window> windows = result.windows();
+                contextBatchSummaries.add(contextSummary("HIERARCHY_ENRICHMENT", batchId(windows), result.context(), result.promptChars(), 0, windows));
+                Parsed enriched = result.parsed();
                 logPhaseCounts("HIERARCHY_ENRICHMENT", windows.get(0).windowId(),
                     Math.max(config.maxEntities(), LINKING_ENDPOINTS_PER_RELATION * config.maxRelations()),
                     config.maxRelations(), enriched.returnedEntities(), enriched.returnedRelations(),
@@ -660,7 +729,7 @@ public final class SourceSemanticExtractionEngine {
                         enrichmentRetiredAssertions++;
                         continue;
                     }
-                    if (claim.subject().equalsIgnoreCase(claim.object())
+                    if (!config.lateIdentityReconciliation() && claim.subject().equalsIgnoreCase(claim.object())
                             && claim.subjectKind().equals(claim.objectKind())) {
                         reject(rejectionReasons, "enrichment: self relationship");
                         rejected++;
@@ -690,23 +759,76 @@ public final class SourceSemanticExtractionEngine {
                 if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
                     mentions.size(), claims.size(), rejected, whitespaceRecovered,
                     "Conceptual hierarchy enrichment"));
-                progress.validated(batchId(windows));
             }
             progress.finishPhase();
+            lastPhase = SemanticExtractionCheckpoint.Phase.ENRICHMENT;
+            if (onCheckpoint != null) onCheckpoint.accept(SemanticExtractionCheckpoint.capture(lastPhase,
+                source, config, allSourceWindows, mentions, claims, verifiedAliases, retiredReviewAssertions,
+                semanticReviewAudit, input, progress.runId(), model, reasoningEffort, completed, progress.retryAttempts(), rejected, LateSemanticIdentityResolution.EMPTY));
+        }
+        checkCancelled(cancelled);
+        // A post-late barrier already contains normalized records and the identity overlay.
+        if (input == null || input.after() != SemanticExtractionCheckpoint.Phase.LATE_IDENTITY) {
+            KindReconciliation finalReconciliation = reconcileOtherKinds(mentions, claims);
+            mentions = finalReconciliation.mentions();
+            claims = finalReconciliation.claims();
+            endpointKindsUpgraded += finalReconciliation.namesUpgraded();
+            ClassificationReconciliation finalClasses = normalizeClassificationKinds(mentions, claims);
+            mentions = new ArrayList<>(finalClasses.mentions());
+            claims = new ArrayList<>(finalClasses.claims());
+            classificationKindsCorrected += finalClasses.kindsCorrected();
+            logPhaseState("FINAL_NORMALIZED_BEFORE_BUILD", mentions, claims, rejected);
+        }
+        LateSemanticIdentityResolution lateResolution = input != null && input.resolution() != null
+            ? input.resolution().restore() : LateSemanticIdentityResolution.EMPTY;
+        if (config.lateIdentityReconciliation()) {
+            // Freeze the final discovery inventory. Requests propose identity
+            // decisions only; no mutations until all required batches validate.
+            LateSemanticIdentityReconciler reconciler = new LateSemanticIdentityReconciler(
+                allSourceWindows, mentions, claims, reviewCanonicalNames, cancelled);
+            List<LateSemanticIdentityReconciler.Batch> lateBatches = reconciler.plan(cancelled);
+            LOG.warn("Semantic late identity PLAN requests={} counts={}", lateBatches.size(), reconciler.planCounts());
+            total = total - allSourceWindows.size() + lateBatches.size();
+            progress.setTotalPlanned(total);
+            progress.begin("Late identity reconciliation", lateBatches.stream()
+                .map(LateSemanticIdentityReconciler.Batch::id).toList());
+            String template = lateBatches.isEmpty() ? null : Prompts.loadKnowledgeGraphLateIdentityPrompt();
+            List<Callable<List<SourceSemanticLateIdentityResponse.Action>>> jobs = new ArrayList<>();
+            for (var batch : lateBatches) {
+                jobs.add(() -> lateIdentityBatch(batch, template, responder, cancelled, progress));
+            }
+            List<List<SourceSemanticLateIdentityResponse.Action>> results = executePhase(localExecutor,
+                jobs, lateBatches.stream().map(LateSemanticIdentityReconciler.Batch::id).toList(),
+                "Late identity reconciliation", cancelled, progress);
+            for (int i = 0; i < lateBatches.size(); i++) {
+                checkCancelled(cancelled);
+                var batch = lateBatches.get(i);
+                reconciler.accept(batch, results.get(i), cancelled);
+                completed++;
+                if (onProgress != null) onProgress.accept(new WindowProgress(completed, total,
+                    mentions.size(), claims.size(), rejected, whitespaceRecovered, "Late identity reconciliation"));
+            }
+            lateResolution = reconciler.resolve(lateBatches.size(), cancelled);
+            int lateRejected = ((Number) lateResolution.metrics.get("lateIdentityRejectedActions")).intValue();
+            rejected += lateRejected;
+            // Counts and controlled rejection reasons only, never source content.
+            LOG.warn("Semantic late identity COMPLETE requests={} occurrenceGroups={} pairs={} merges={} distinctions={} flags={} rejected={}",
+                lateBatches.size(), lateResolution.metrics.get("lateIdentityOccurrenceGroups"),
+                lateResolution.metrics.get("lateIdentityCandidatePairs"), lateResolution.metrics.get("lateIdentityMerges"),
+                lateResolution.metrics.get("lateIdentityDistinctions"), lateResolution.metrics.get("lateIdentityFlags"), lateRejected);
+            @SuppressWarnings("unchecked")
+            Map<String, Integer> lateReasons = (Map<String, Integer>) lateResolution.metrics.get("lateIdentityRejectionReasons");
+            lateReasons.forEach((key, count) -> rejectionReasons.merge("late-identity: " + key, count, Integer::sum));
+            progress.finishPhase();
+            lastPhase = SemanticExtractionCheckpoint.Phase.LATE_IDENTITY;
+            if (onCheckpoint != null) onCheckpoint.accept(SemanticExtractionCheckpoint.capture(lastPhase,
+                source, config, allSourceWindows, mentions, claims, verifiedAliases, retiredReviewAssertions,
+                semanticReviewAudit, input, progress.runId(), model, reasoningEffort, completed, progress.retryAttempts(), rejected, lateResolution));
         }
         checkCancelled(cancelled);
         progress.building();
-        KindReconciliation finalReconciliation = reconcileOtherKinds(mentions, claims);
-        mentions = finalReconciliation.mentions();
-        claims = finalReconciliation.claims();
-        endpointKindsUpgraded += finalReconciliation.namesUpgraded();
-        ClassificationReconciliation finalClasses = normalizeClassificationKinds(mentions, claims);
-        mentions = new ArrayList<>(finalClasses.mentions());
-        claims = new ArrayList<>(finalClasses.claims());
-        classificationKindsCorrected += finalClasses.kindsCorrected();
-        logPhaseState("FINAL_NORMALIZED_BEFORE_BUILD", mentions, claims, rejected);
         GraphDirectedCollection graph = SourceSemanticGraphBuilder.build(source, model,
-            mentions, claims, rejected, verifiedAliases);
+            mentions, claims, rejected, verifiedAliases, lateResolution, cancelled, input == null ? null : input.parentGraph());
         for (var node : graph.getNodes()) {
             if ("OTHER".equals(node.getNodeKind())) {
                 node.getProperties().put("entityKindReviewRecommended", true);
@@ -723,19 +845,24 @@ public final class SourceSemanticExtractionEngine {
             params.put("maxRelationsPerRequest", config.maxRelations());
             params.put("extractionRequests", completed);
             params.put("extractionExecutionId", progress.runId());
+            params.put("extractionPhaseInputPolicy", "FROZEN_PHASE_SNAPSHOT_ORDERED_COMMIT");
+            if (config.lateIdentityReconciliation()) params.put("lateIdentityCandidatePolicy", "SOURCE_EXPLICIT_ALIAS_AND_CONFLICTING_SCOPE_V1");
+            if (reasoningEffort != null) params.put("reasoningEffort", reasoningEffort);
             params.put("extractionRejectionReasons", Map.copyOf(rejectionReasons));
             params.put("aliasWhitespaceRecoveredEvidenceRecords", whitespaceRecovered);
             params.put("quoteValidation", "NONE_FOR_ENTITIES_AND_RELATIONSHIPS");
             params.put("sourceLocatorPolicy", "KNOWN_WINDOW_REQUIRED; PASSAGE_OPTIONAL; WINDOW_ONLY_ON_UNRESOLVED_PASSAGE; REPORTED_QUOTE_UNVERIFIED");
-            params.put("sourceWindowManifest", allSourceWindows.stream().map(w -> Map.of(
-                "windowId", w.windowId(), "segments", w.segments().stream().map(seg -> Map.of(
-                    "passageId", seg.passageId(), "offsetWithinPassage", seg.offsetWithinPassage(),
-                    "length", seg.endInWindow() - seg.startInWindow())).toList())).toList());
+            params.put("sourceWindowManifest", windowManifest(allSourceWindows));
             params.put("windowOnlyMentionRecords", mentions.stream().filter(m -> m.passageId() == null).count());
             params.put("windowOnlyClaimRecords", claims.stream().filter(c -> c.passageId() == null).count());
             params.put("hierarchyEnrichmentJsonRetries", progress.retryAttempts());
             params.put("extractionNetworkAttempts", completed + progress.retryAttempts());
             params.put("documentWideAnalysis", config.documentWideAnalysis());
+            params.put("initialIdentityReconciliationEnabled", config.initialIdentityReconciliation());
+            params.put("documentLinkingEnabled", config.documentLinking());
+            params.put("semanticReviewEnabled", config.semanticReview());
+            params.put("hierarchyEnrichmentEnabled", config.hierarchyEnrichment());
+            params.put("lateIdentityReconciliationEnabled", config.lateIdentityReconciliation());
             params.put("acceptedExplicitEntityAliases", verifiedAliases.size());
             params.put("documentLinkCandidateClaims", documentLinkClaims);
             params.put("documentHierarchyCandidateClaims", documentHierarchyClaims);
@@ -749,7 +876,9 @@ public final class SourceSemanticExtractionEngine {
             params.put("newDocumentLinkEntities", newDocumentLinkEntities);
             params.put("classificationEndpointKindsNormalized", classificationKindsCorrected);
             params.put("classificationKindPolicy", "INSTANCE_OF object and SUBCLASS_OF endpoints are CLASS; no new classification edges inferred");
-            params.put("endpointIdentityPolicy", "Exact normalized names and unique known kinds only; ambiguous identities remain separate");
+            params.put("endpointIdentityPolicy", lateResolution != LateSemanticIdentityResolution.EMPTY
+                ? "Occurrence-aware late reconciliation; source-anchored decisions; unresolved context flagged"
+                : "Exact normalized names and unique known kinds only; explicit kind conflicts remain separate");
             params.put("semanticReviewRequests", reviewRequests);
             params.put("semanticReviewClaimsOmittedFromPrompt", reviewClaimsOmitted);
             params.put("semanticReviewCorrectedClaims", reviewCorrections);
@@ -771,6 +900,32 @@ public final class SourceSemanticExtractionEngine {
             params.put("semanticReviewAssignedClaims", reviewClaimsAssigned);
             params.put("contextBatchPolicy", "PRIMARY_SOURCE_WINDOW_RELEVANT_TYPED_NEIGHBORHOOD_V1");
             params.put("contextBatchSummaries", List.copyOf(contextBatchSummaries));
+            if (input != null) {
+                boolean reconstructedInput = input.parentGraph() != null && input.history().isEmpty();
+                params.put("extractionInputMode", reconstructedInput ? "RECONSTRUCTED_GRAPH" : "EXACT_PHASE_CHECKPOINT");
+                params.put("resumedAfterPhase", reconstructedInput ? "RECONSTRUCTED_FINAL_GRAPH" : input.after().name());
+                params.put("originReconstructedGraph", input.parentGraph() != null);
+                params.put("inheritedCandidateMentions", input.mentions().size());
+                params.put("inheritedCandidateClaims", input.claims().size());
+                params.put("inheritedReviewAuditCount", inheritedReviewAuditCount);
+                params.put("inheritedRetiredAssertionCount", input.retiredAssertions().size());
+                params.put("priorExecutionSegments", input.history());
+                params.put("identityResolutionReplay", input.after() == SemanticExtractionCheckpoint.Phase.LATE_IDENTITY);
+                if (input.resolution() != null) {
+                    params.put("inheritedLateIdentityMetrics", input.resolution().metrics());
+                    // Current execution made no late identity requests. Other late metrics describe the retained overlay.
+                    params.put("lateIdentityRequests", 0);
+                    params.put("lateIdentityRejectedActions", 0);
+                    params.put("lateIdentityRejectionReasons", Map.of());
+                }
+                if (input.parentGraph() != null) SemanticGraphRefinement.attachLineage(graph, input.parentGraph(), params);
+                // An assertion can have contributors from multiple executions. Do not label all inherited evidence
+                // as having been extracted by this execution's model.
+                for (var edge : graph.getEdges()) {
+                    edge.getRelationship().getProperties().remove("extractionModel");
+                    edge.getRelationship().getProperties().put("extractionModelAttribution", "SEE_EXECUTION_AND_PARENT_PROVENANCE");
+                }
+            }
             graph.getRunProvenance().setParameters(params);
         }
         if (enrichmentRetiredAssertions > 0) LOG.warn("Semantic enrichment skipped {} assertions retired by review", enrichmentRetiredAssertions);
@@ -791,9 +946,155 @@ public final class SourceSemanticExtractionEngine {
             enrichmentRequests, enrichmentClaims, enrichmentNewEntities);
     }
 
+    static List<Map<String, Object>> windowManifest(List<Window> windows) {
+        return windows.stream().map(w -> Map.<String, Object>of(
+            "windowId", w.windowId(), "segments", w.segments().stream().map(seg -> Map.of(
+                "passageId", seg.passageId(), "offsetWithinPassage", seg.offsetWithinPassage(),
+                "length", seg.endInWindow() - seg.startInWindow())).toList())).toList();
+    }
+
+    public static int remainingRequestCount(SourceDocumentSnapshot source, KnowledgeGraphExtractionConfig config,
+            SemanticExtractionCheckpoint input) {
+        if (input == null) return requestCount(source, config);
+        return requestCount(source, input.remaining(config)) - input.windows().size();
+    }
+
     private static String batchId(List<Window> windows) {
         return windows.size() == 1 ? windows.get(0).windowId()
             : windows.get(0).windowId() + "-" + windows.get(windows.size() - 1).windowId();
+    }
+
+    private record DiscoveryResult(List<Window> windows, BatchContext context, int promptChars,
+            Parsed parsed, String retryPrompt) { }
+    private record ReviewWorkResult(ReviewBatch batch, BatchContext context, int promptChars,
+            List<SourceSemanticReviewResponse.Action> actions) { }
+
+    private static <T> List<T> executePhase(LocalExecutor executor, List<Callable<T>> jobs,
+            List<String> ids, String phase, BooleanSupplier cancelled,
+            SemanticExtractionProgress progress) throws Exception {
+        if (jobs.isEmpty()) return List.of();
+        try {
+            List<T> results = executor.execute(List.copyOf(jobs), cancelled);
+            checkCancelled(cancelled);
+            if (results.size() != jobs.size()) throw new IllegalStateException("Incomplete " + phase + " results");
+            return results;
+        } catch (LocalRequestFailure failure) {
+            String id = ids.get(failure.index());
+            progress.failed(id);
+            throw new IllegalStateException(phase + " failed in " + id + ": " + failure.getMessage()
+                + "; no partial graph was published", failure);
+        }
+    }
+
+    private static DiscoveryResult discoverBatch(List<Window> windows, List<Window> allWindows,
+            List<SourceSemanticGraphBuilder.Mention> mentions, List<SourceSemanticGraphBuilder.Claim> claims,
+            Map<String, String> canonical, Map<String, Map<String, String>> preceding,
+            KnowledgeGraphExtractionConfig config, Responder responder, BooleanSupplier cancelled,
+            SemanticExtractionProgress progress, boolean enrichment) throws Exception {
+        String id = batchId(windows);
+        String phase = enrichment ? "HIERARCHY_ENRICHMENT" : "DOCUMENT_LINKING";
+        try {
+            checkCancelled(cancelled);
+            BatchContext context = batchContext(windows.get(0), allWindows, mentions, claims,
+                List.of(), canonical, preceding);
+            String prompt = enrichment ? enrichmentPrompt(windows, context, config) : linkingPrompt(windows, context, config);
+            logPhaseStart(phase, windows);
+            String response = request(progress, id, responder, prompt, cancelled);
+            Parsed parsed;
+            try {
+                parsed = parseDiscovery(response, windows, mentions, claims, config);
+            } catch (JsonParseException syntax) {
+                if (!enrichment) throw syntax;
+                LOG.warn("Semantic enrichment JSON RETRY batch={} diagnostic={} maxAdditionalAttempts=1",
+                    id, responseContractDiagnostic(syntax));
+                progress.retryPending(id);
+                return new DiscoveryResult(windows, context, prompt.length(), null, prompt);
+            }
+            checkCancelled(cancelled);
+            progress.validated(id);
+            return new DiscoveryResult(windows, context, prompt.length(), parsed, null);
+        } catch (JsonProcessingException | IllegalArgumentException malformed) {
+            progress.failed(id);
+            throw new IllegalStateException("Semantic batch " + id + ": " + responseContractDiagnostic(malformed), malformed);
+        } catch (Exception failure) {
+            if (!cancelled.getAsBoolean() && !(failure instanceof CancellationException)
+                    && !(failure instanceof InterruptedException)) progress.failed(id);
+            throw failure;
+        }
+    }
+
+    private static Parsed parseDiscovery(String response, List<Window> windows,
+            List<SourceSemanticGraphBuilder.Mention> mentions, List<SourceSemanticGraphBuilder.Claim> claims,
+            KnowledgeGraphExtractionConfig config) throws JsonProcessingException {
+        return parseBatch(response, windows, mentions, claims,
+            Math.max(config.maxEntities(), LINKING_ENDPOINTS_PER_RELATION * config.maxRelations()),
+            config.maxRelations(), true);
+    }
+
+    private static DiscoveryResult retryEnrichment(DiscoveryResult first,
+            List<SourceSemanticGraphBuilder.Mention> mentions, List<SourceSemanticGraphBuilder.Claim> claims,
+            KnowledgeGraphExtractionConfig config, Responder responder, BooleanSupplier cancelled,
+            SemanticExtractionProgress progress) throws Exception {
+        String id = batchId(first.windows());
+        try {
+            String response = request(progress, id, responder, first.retryPrompt()
+                + "\nJSON FORMAT RETRY: Return one complete valid JSON object only. Escape quotation marks, backslashes and line breaks inside strings. No trailing commas or commentary. Keep supporting quotations short. Preserve all supported records.", cancelled);
+            Parsed parsed = parseDiscovery(response, first.windows(), mentions, claims, config);
+            checkCancelled(cancelled);
+            progress.validated(id);
+            return new DiscoveryResult(first.windows(), first.context(), first.promptChars(), parsed, null);
+        } catch (JsonProcessingException | IllegalArgumentException malformed) {
+            progress.failed(id);
+            throw new IllegalStateException("Semantic batch " + id + ": " + responseContractDiagnostic(malformed), malformed);
+        }
+    }
+
+    private static ReviewWorkResult reviewBatch(ReviewBatch batch, List<Window> allWindows,
+            List<SourceSemanticGraphBuilder.Mention> mentions, List<SourceSemanticGraphBuilder.Claim> claims,
+            Map<String, String> canonical, Map<String, Map<String, String>> preceding,
+            Responder responder, BooleanSupplier cancelled, SemanticExtractionProgress progress) throws Exception {
+        String id = batch.id();
+        try {
+            checkCancelled(cancelled);
+            List<Window> group = batch.windows();
+            BatchContext context = batchContext(group.get(0), allWindows, mentions, claims,
+                batch.claims().values(), canonical, preceding);
+            String prompt = reviewPrompt(group, batch.claims(), context);
+            logPhaseStart("SEMANTIC_REVIEW", group);
+            String response = request(progress, id, responder, prompt, cancelled);
+            var payload = readResponse(response, SourceSemanticReviewResponse.class);
+            var actions = recordsOrEmpty(payload.actions(), "review", id, "actions");
+            if (actions.size() > MAX_RESPONSE_REVIEW_OR_ALIAS_RECORDS)
+                throw new IllegalArgumentException("Response contract: review actions exceed parser safety ceiling");
+            checkCancelled(cancelled);
+            progress.validated(id);
+            return new ReviewWorkResult(batch, context, prompt.length(), actions);
+        } catch (JsonProcessingException | IllegalArgumentException malformed) {
+            progress.failed(id);
+            throw new IllegalStateException("Semantic batch " + id + ": " + responseContractDiagnostic(malformed), malformed);
+        }
+    }
+
+    private static List<SourceSemanticLateIdentityResponse.Action> lateIdentityBatch(
+            LateSemanticIdentityReconciler.Batch batch, String template, Responder responder,
+            BooleanSupplier cancelled, SemanticExtractionProgress progress) throws Exception {
+        String id = batch.id();
+        try {
+            checkCancelled(cancelled);
+            String prompt = Prompts.insertKnowledgeGraphLateIdentityVariables(template,
+                MAPPER.writeValueAsString(batch.payload()));
+            String response = request(progress, id, responder, prompt, cancelled);
+            var payload = readResponse(response, SourceSemanticLateIdentityResponse.class);
+            var actions = recordsOrEmpty(payload.actions(), "late identity", id, "actions");
+            if (actions.size() > MAX_RESPONSE_REVIEW_OR_ALIAS_RECORDS)
+                throw new IllegalArgumentException("Response contract: late identity actions exceed parser safety ceiling");
+            checkCancelled(cancelled);
+            progress.validated(id);
+            return actions;
+        } catch (JsonProcessingException | IllegalArgumentException malformed) {
+            progress.failed(id);
+            throw new IllegalStateException("Semantic batch " + id + ": " + responseContractDiagnostic(malformed), malformed);
+        }
     }
 
     private static String request(SemanticExtractionProgress progress, String id,
@@ -994,7 +1295,7 @@ public final class SourceSemanticExtractionEngine {
         return new IdentityPass(List.copyOf(accepted), Map.copyOf(reasons));
     }
 
-    private static boolean explicitEquivalence(String quote, String alias, String canonical) {
+    static boolean explicitEquivalence(String quote, String alias, String canonical) {
         if (quote == null || quote.isBlank() || quote.length() > 1200) return false;
         String normalized = quote.toLowerCase(Locale.ROOT);
         String aliasText = alias.strip().toLowerCase(Locale.ROOT);
@@ -1498,23 +1799,18 @@ public final class SourceSemanticExtractionEngine {
     private static String reviewId(String value) { return value == null ? null : value.strip(); }
     private static boolean blank(String value) { return value == null || value.isBlank(); }
 
-    private static ReviewDelta applyReview(String response, List<Window> windows,
+    private static ReviewDelta applyReview(List<SourceSemanticReviewResponse.Action> actions, List<Window> windows,
             Map<String, SourceSemanticGraphBuilder.Claim> selected,
             Map<String, SourceSemanticGraphBuilder.Claim> working,
             List<SourceSemanticGraphBuilder.Mention> mentions,
-            List<Map<String, Object>> audit, Set<String> retiredReviewAssertions, Map<String, String> canonicalNames, String runId, String batch, BatchContext context) throws JsonProcessingException {
-        SourceSemanticReviewResponse payload = readResponse(response, SourceSemanticReviewResponse.class);
-        List<SourceSemanticReviewResponse.Action> actions = recordsOrEmpty(payload.actions(), "review", batch, "actions");
-        if (actions.size() > MAX_RESPONSE_REVIEW_OR_ALIAS_RECORDS) {
-            throw new IllegalArgumentException("Response contract: review actions[] exceeds parser safety ceiling "
-                + MAX_RESPONSE_REVIEW_OR_ALIAS_RECORDS);
-        }
+            List<SourceSemanticGraphBuilder.Claim> frozenClaims,
+            List<Map<String, Object>> audit, Set<String> retiredReviewAssertions, Map<String, String> canonicalNames, String runId, String batch, BatchContext context) {
         Map<String, Window> validWindows = new LinkedHashMap<>();
         for (Window window : windows) validWindows.put(window.windowId(), window);
         Map<String, Set<String>> knownKinds = new LinkedHashMap<>();
         Set<String> known = new HashSet<>(), supplied = new HashSet<>();
         for (var mention : mentions) recordKind(knownKinds, known, mention.name(), mention.kind());
-        for (var claim : working.values()) {
+        for (var claim : frozenClaims) {
             recordKind(knownKinds, known, claim.subject(), claim.subjectKind());
             recordKind(knownKinds, known, claim.object(), claim.objectKind());
         }
@@ -1697,7 +1993,7 @@ public final class SourceSemanticExtractionEngine {
         }
     }
 
-    private static void checkCancelled(BooleanSupplier cancelled) {
+    static void checkCancelled(BooleanSupplier cancelled) {
         if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
             throw new CancellationException("Knowledge graph extraction cancelled");
         }

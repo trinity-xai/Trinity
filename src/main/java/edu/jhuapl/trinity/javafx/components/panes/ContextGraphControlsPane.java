@@ -13,9 +13,11 @@ import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphProjectionMod
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphCommunityParams;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphCommunityHierarchy;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphHyperbolicPackingParams;
+import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphRadialDisplay;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphEdgeDisplayMode;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphEntitySearchResult;
 import javafx.geometry.Insets;
+import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ChoiceBox;
@@ -41,13 +43,14 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 import javafx.util.StringConverter;
 
+import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.List;
 
 /** Dedicated floating controls for the Context Graph view. */
 public final class ContextGraphControlsPane extends LitPathPane {
-    public static final String CONTROLS_LAYOUT_VERSION = "CG-PRIORITY1-OPAQUE-ILLUMINATION-GUI-2026-11-16";
+    public static final String CONTROLS_LAYOUT_VERSION = "CG-V1B1-RADIAL-DISPLAY-2026-12-04";
 
     public ContextGraphControlsPane(Scene scene, Pane parent, ContextGraphController graphController,
                                     ContextGraph3DPane graphPane) {
@@ -185,6 +188,9 @@ public final class ContextGraphControlsPane extends LitPathPane {
         entityResults.setMinHeight(0);
         entityResults.setMaxHeight(Double.MAX_VALUE);
         Label searchSummary = new Label("Type to find an entity");
+        searchSummary.setWrapText(true);
+        searchSummary.setMinWidth(0);
+        searchSummary.setMaxWidth(Double.MAX_VALUE);
         CheckBox focusFoundEntity = new CheckBox("Focus on selected entity");
         focusFoundEntity.setSelected(true);
         Button selectFoundEntity = new Button("Select Entity");
@@ -202,15 +208,23 @@ public final class ContextGraphControlsPane extends LitPathPane {
         entityQuery.textProperty().addListener((obs, oldText, newText) -> updateSearch.run());
         entityResults.getSelectionModel().selectedItemProperty().addListener((obs, oldResult, result) ->
             selectFoundEntity.setDisable(result == null));
+        Runnable updateSelectedSearchStatus = () -> {
+            ContextGraphEntitySearchResult chosen = entityResults.getSelectionModel().getSelectedItem();
+            if (chosen == null || !chosen.entityId().equals(graphController.getSelectedNodeId())) return;
+            String placementStatus = graphController.getContextualEntityStatus(chosen.entityId());
+            searchSummary.setText("Selected: " + chosen.displayName()
+                + (graphController.isNodeVisibleByLabel(chosen.entityId())
+                    ? "" : " (hidden by category filter)")
+                + (placementStatus.isEmpty() ? "" : "\n" + placementStatus));
+        };
         Runnable selectMatch = () -> {
             ContextGraphEntitySearchResult chosen = entityResults.getSelectionModel().getSelectedItem();
             if (chosen == null) return;
-            if (graphPane.selectEntity(chosen.entityId(), focusFoundEntity.isSelected())) {
-                searchSummary.setText("Selected: " + chosen.displayName()
-                    + (graphController.isNodeVisibleByLabel(chosen.entityId())
-                        ? "" : " (hidden by category filter)"));
-            }
+            if (graphPane.selectEntity(chosen.entityId(), focusFoundEntity.isSelected()))
+                updateSelectedSearchStatus.run();
         };
+        scene.addEventHandler(GraphEvent.GRAPH_COMMUNITY_HIERARCHY_CHANGED, e -> updateSelectedSearchStatus.run());
+        scene.addEventHandler(GraphEvent.GRAPH_PROJECTION_APPLIED, e -> updateSelectedSearchStatus.run());
         selectFoundEntity.setOnAction(e -> selectMatch.run());
         entityQuery.setOnAction(e -> {
             if (entityResults.getSelectionModel().getSelectedItem() == null
@@ -423,12 +437,20 @@ public final class ContextGraphControlsPane extends LitPathPane {
             targetCommunitySize.setValue("Auto");
             updateAlgorithmFields.run();
         });
+        VBox detectorFields = new VBox(8,
+            settingRow("Resolution \u03b3", communityResolution,
+                "1.0 = standard weighted modularity."),
+            settingRow("Maximum computed levels", maximumLevels,
+                "Maximum computed hierarchy depth, not the displayed context resolution."),
+            settingRow("Preferred layout group size", targetCommunitySize,
+                "A preferred group size, not a hard constraint."));
+        TitledPane detectorSettings = new TitledPane("Community Detection Settings", detectorFields);
+        detectorSettings.setExpanded(false);
+        detectorSettings.setMaxWidth(Double.MAX_VALUE);
         VBox communityPanel = new VBox(8,
-            new Label("Community detector"), communityAlgorithm,
-            new Label("Resolution γ (1.0 = standard weighted modularity)"), communityResolution,
-            new Label("Maximum computed levels (not visible detail)"), maximumLevels,
-            new Label("Preferred layout group size (not a hard constraint)"), targetCommunitySize,
-            recomputeCommunities);
+            settingRow("Community detector", communityAlgorithm,
+                "Auto selects Louvain. Classic Poincare retains its own legacy grouping."),
+            detectorSettings, recomputeCommunities);
         ContextGraphHyperbolicPackingParams initialPacking = graphController.getPackingParams();
         ComboBox<ContextGraphHyperbolicPackingParams.Placement> placementMode = new ComboBox<>();
         placementMode.getItems().addAll(ContextGraphHyperbolicPackingParams.Placement.values());
@@ -443,34 +465,89 @@ public final class ContextGraphControlsPane extends LitPathPane {
         angularSpread.setEditable(true);
         sizeCommunityControl(angularSpread);
         installCommitOnFocusLost(angularSpread);
+        Spinner<Double> classicDistance = signedScaleSpinner(
+            ContextGraphHyperbolicPackingParams.CLASSIC_DISTANCE_LIMIT, initialPacking.classicDistanceScale());
+        Spinner<Double> classicAngular = signedScaleSpinner(
+            ContextGraphHyperbolicPackingParams.CLASSIC_ANGULAR_LIMIT, initialPacking.classicAngularScale());
+        Spinner<Double> radialDistribution = scaleSpinner(ContextGraphRadialDisplay.MIN_EXPONENT,
+            ContextGraphRadialDisplay.MAX_EXPONENT, graphController.getRadialDistribution(),
+            ContextGraphRadialDisplay.INCREMENT);
+        VBox classicFields = new VBox(8,
+            settingRow("Hyperbolic distance scale", classicDistance,
+                "1.00 = default local geometry (original geometry in Classic). Negative values reverse local displacements; "
+                    + "zero collapses each component to its root. Extreme settings may overlap entities."),
+            settingRow("Branch angular spread scale", classicAngular,
+                "1.00 = default local geometry (original geometry in Classic). Negative values reflect lateral directions; "
+                    + "zero narrows affected caps to their axes. Aperture magnitude is capped at 180 degrees."),
+            settingRow("Radial distribution", radialDistribution,
+                "Display only, after hyperbolic focus: 1.00 = original; below 1 moves points outward, "
+                    + "above 1 moves points inward. Does not change model distances or undo boundary clamping."));
+        VBox alternativeFields = new VBox(8,
+            settingRow("Angular allocation", angularAllocation, "Angular allocation for non-Classic placements."),
+            settingRow("Branch angular spread (degrees)", angularSpread,
+                "Existing non-Classic angular spread in degrees."));
         Runnable updatePackingFields = () -> {
-            boolean structural = placementMode.getValue()
-                == ContextGraphHyperbolicPackingParams.Placement.STRUCTURAL_BACKBONE;
-            angularAllocation.setDisable(structural);
-            angularSpread.setDisable(structural);
+            boolean structural = placementMode.getValue() != null
+                && placementMode.getValue().usesSignedGeometry();
+            showSection(classicFields, structural);
+            showSection(alternativeFields, !structural);
         };
-        placementMode.setOnAction(e -> updatePackingFields.run());
+        placementMode.valueProperty().addListener((obs, oldValue, newValue) -> updatePackingFields.run());
         updatePackingFields.run();
+        TitledPane hyperbolicLayoutSettings = new TitledPane("Hyperbolic Layout Settings",
+            new VBox(8, classicFields, alternativeFields));
+        hyperbolicLayoutSettings.setExpanded(false);
+        hyperbolicLayoutSettings.setMaxWidth(Double.MAX_VALUE);
         Label packingError = new Label();
         packingError.setWrapText(true);
+        packingError.setMinWidth(0);
+        packingError.setMaxWidth(Double.MAX_VALUE);
+        packingError.visibleProperty().bind(packingError.textProperty().isNotEmpty());
+        packingError.managedProperty().bind(packingError.visibleProperty());
         Button applyPacking = new Button("Apply Layout");
         applyPacking.setOnAction(e -> {
             try {
-                // Keep hidden packing parameters exactly as they currently exist.
+                boolean structural = placementMode.getValue() != null
+                    && placementMode.getValue().usesSignedGeometry();
+                if (structural) {
+                    classicDistance.commitValue();
+                    classicAngular.commitValue();
+                    radialDistribution.commitValue();
+                } else angularSpread.commitValue();
+                // Keep hidden packing parameters and the other placement's settings.
                 ContextGraphHyperbolicPackingParams active = graphController.getPackingParams();
                 ContextGraphHyperbolicPackingParams updated =
                     new ContextGraphHyperbolicPackingParams(placementMode.getValue(),
                         angularAllocation.getValue(), angularSpread.getValue(),
                         active.siblingGapDegrees(), active.massInfluence(),
-                        active.radialProfile(), active.radialStep(), active.customSteps());
+                        active.radialProfile(), active.radialStep(), active.customSteps(),
+                        classicDistance.getValue(), classicAngular.getValue());
                 packingError.setText("");
-                graphController.setPackingParams(updated);
+                graphController.setPackingParams(updated, structural ? radialDistribution.getValue()
+                    : graphController.getRadialDistribution());
             } catch (IllegalArgumentException invalid) {
                 packingError.setText("Invalid packing settings: " + invalid.getMessage());
             }
         });
+        // A single compact status, not another setting or diagnostic panel.
+        Label contextualStatus = new Label();
+        contextualStatus.setWrapText(true);
+        contextualStatus.setMinWidth(0);
+        contextualStatus.setMaxWidth(Double.MAX_VALUE);
+        contextualStatus.visibleProperty().bind(contextualStatus.textProperty().isNotEmpty());
+        contextualStatus.managedProperty().bind(contextualStatus.visibleProperty());
+        Runnable updateContextualStatus = () -> contextualStatus.setText(graphController.getContextualPlacementStatus());
+        scene.addEventHandler(GraphEvent.GRAPH_COMMUNITY_HIERARCHY_CHANGED, e -> updateContextualStatus.run());
+        scene.addEventHandler(GraphEvent.GRAPH_PROJECTION_APPLIED, e -> updateContextualStatus.run());
+        scene.addEventHandler(GraphEvent.GRAPH_DATA_CLEARED, e -> updateContextualStatus.run());
+        updateContextualStatus.run();
+        VBox hyperbolicPanel = new VBox(8,
+            settingRow("Placement strategy", placementMode,
+                "Select the hyperbolic placement, then Apply Layout."),
+            hyperbolicLayoutSettings, applyPacking, packingError, contextualStatus);
 
-        CheckBox communityColors = new CheckBox("Community colors (diagnostic override)");
+        CheckBox communityColors = new CheckBox("Color by community");
+        communityColors.setTooltip(new Tooltip("Overrides FactorLabel colors only; label visibility is unchanged."));
         communityColors.setSelected(graphController.isCommunityColorDiagnostic());
         communityColors.setOnAction(e ->
             graphController.setCommunityColorDiagnostic(communityColors.isSelected()));
@@ -565,17 +642,21 @@ public final class ContextGraphControlsPane extends LitPathPane {
             placementMode.setValue(defaults.placement());
             angularAllocation.setValue(defaults.allocation());
             angularSpread.getValueFactory().setValue(defaults.angularSpreadDegrees());
+            classicDistance.getValueFactory().setValue(defaults.classicDistanceScale());
+            classicAngular.getValueFactory().setValue(defaults.classicAngularScale());
+            radialDistribution.getValueFactory().setValue(graphController.getRadialDistribution());
+            // Also discard uncommitted editor text if the default value was already set.
+            classicDistance.getEditor().setText(classicDistance.getValueFactory().getConverter().toString(defaults.classicDistanceScale()));
+            classicAngular.getEditor().setText(classicAngular.getValueFactory().getConverter().toString(defaults.classicAngularScale()));
+            radialDistribution.getEditor().setText(radialDistribution.getValueFactory().getConverter()
+                .toString(graphController.getRadialDistribution()));
             packingError.setText("");
             updatePackingFields.run();
             updateDiagnosticLevels.run();
         });
-        communityPanel.getChildren().addAll(new Separator(),
-            new Label("Community coloring (diagnostic, not FactorLabel)"),
-            communityColors, new Label("Context resolution (colors / summarized relationships)"), diagnosticLevel,
-            new Label("Placement strategy"), placementMode,
-            new Label("Angular allocation"), angularAllocation,
-            new Label("Branch angular spread (degrees)"), angularSpread,
-            applyPacking, packingError);
+        communityPanel.getChildren().addAll(new Separator(), communityColors,
+            settingRow("Context resolution", diagnosticLevel,
+                "Controls community coloring and summarized relationship resolution."));
         communityPanel.setPadding(new Insets(12));
         communityPanel.setMinWidth(0);
         communityPanel.setPrefWidth(0);
@@ -598,9 +679,16 @@ public final class ContextGraphControlsPane extends LitPathPane {
             new GraphControlsView(scene, true));
         graphLayoutSettings.setExpanded(false);
         graphLayoutSettings.setMaxWidth(Double.MAX_VALUE);
+        Runnable updateProjectionFields = () -> {
+            boolean hyperbolic = projection.getValue() != null && projection.getValue().isHyperbolic();
+            showSection(graphLayoutSettings, !hyperbolic);
+            showSection(hyperbolicPanel, hyperbolic);
+        };
+        projection.valueProperty().addListener((obs, oldValue, newValue) -> updateProjectionFields.run());
+        updateProjectionFields.run();
         VBox projectionContent = new VBox(12,
-            new Label("Coordinate projection"), projection, projectionActions,
-            new Separator(), graphLayoutSettings,
+            settingRow("Coordinate projection", projection, "Choose the coordinate projection."), projectionActions,
+            new Separator(), graphLayoutSettings, hyperbolicPanel,
             new Separator(),
             new ContextGraphSceneReferenceControls(graphPane.getSceneReferences(),
                 graphPane::refreshCartesianGridSizing));
@@ -692,6 +780,56 @@ public final class ContextGraphControlsPane extends LitPathPane {
             if (node instanceof Parent parent)
                 pending.addAll(parent.getChildrenUnmodifiable());
         }
+    }
+
+    private static void showSection(Node node, boolean show) {
+        node.setVisible(show);
+        node.setManaged(show);
+        node.setDisable(!show);
+    }
+
+    /** Compact form rows reuse the application's stylesheet and bounded selectors. */
+    private static HBox settingRow(String caption, Control control, String help) {
+        Label label = new Label(caption);
+        label.setWrapText(true);
+        label.setMinWidth(0);
+        label.setPrefWidth(220);
+        label.setLabelFor(control);
+        label.setTooltip(new Tooltip(help));
+        control.setTooltip(new Tooltip(help));
+        HBox row = new HBox(10, label, control);
+        row.setAlignment(Pos.CENTER_LEFT);
+        row.setMinWidth(0);
+        return row;
+    }
+
+    private static Spinner<Double> signedScaleSpinner(double limit, double initial) {
+        return scaleSpinner(-limit, limit, initial, ContextGraphHyperbolicPackingParams.CLASSIC_SCALE_INCREMENT);
+    }
+
+    private static Spinner<Double> scaleSpinner(double min, double max, double initial, double increment) {
+        SpinnerValueFactory.DoubleSpinnerValueFactory factory =
+            new SpinnerValueFactory.DoubleSpinnerValueFactory(min, max, initial, increment);
+        factory.setConverter(new StringConverter<>() {
+            @Override public String toString(Double value) {
+                if (value == null || !Double.isFinite(value)) return "";
+                BigDecimal decimal = BigDecimal.valueOf(value);
+                return decimal.setScale(Math.max(2, decimal.scale())).toPlainString();
+            }
+            @Override public Double fromString(String text) {
+                double value = Double.parseDouble(text.trim());
+                if (!Double.isFinite(value) || value < min || value > max)
+                    throw new IllegalArgumentException("Scale must be in [" + min + ", " + max + "]");
+                return value == 0.0 ? 0.0 : value;
+            }
+        });
+        Spinner<Double> spinner = new Spinner<>(factory);
+        spinner.setEditable(true);
+        spinner.setMinWidth(0);
+        spinner.setPrefWidth(130);
+        spinner.setMaxWidth(130);
+        installCommitOnFocusLost(spinner);
+        return spinner;
     }
 
     /** Keep community selectors at readable, predictable widths without forcing the pane wider. */

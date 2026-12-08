@@ -22,6 +22,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.concurrent.CancellationException;
 
 /**
  * Builds a semantic-only Context Graph from document-derived LLM output.
@@ -111,6 +113,21 @@ public final class SourceSemanticGraphBuilder {
     public static GraphDirectedCollection build(SourceDocumentSnapshot source, String model,
             Collection<Mention> mentions, Collection<Claim> claims, int rejectedRecords,
             Collection<SupportedAlias> supportedAliases) {
+        return build(source, model, mentions, claims, rejectedRecords, supportedAliases,
+            LateSemanticIdentityResolution.EMPTY, () -> false);
+    }
+
+    static GraphDirectedCollection build(SourceDocumentSnapshot source, String model,
+            Collection<Mention> mentions, Collection<Claim> claims, int rejectedRecords,
+            Collection<SupportedAlias> supportedAliases, LateSemanticIdentityResolution resolution,
+            BooleanSupplier cancelled) {
+        return build(source, model, mentions, claims, rejectedRecords, supportedAliases, resolution, cancelled, null);
+    }
+
+    static GraphDirectedCollection build(SourceDocumentSnapshot source, String model,
+            Collection<Mention> mentions, Collection<Claim> claims, int rejectedRecords,
+            Collection<SupportedAlias> supportedAliases, LateSemanticIdentityResolution resolution,
+            BooleanSupplier cancelled, GraphDirectedCollection parentGraph) {
         Objects.requireNonNull(supportedAliases, "supportedAliases");
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(model, "model");
@@ -135,7 +152,9 @@ public final class SourceSemanticGraphBuilder {
         params.put("inputPassages", source.passages().size());
         params.put("rejectedExtractionRecords", rejectedRecords);
         params.put("evidenceCheck", "LLM-reported quotes retained without source-text matching or verified offsets");
-        params.put("entityResolution", "document-local name + kind; source-verified explicit aliases only");
+        params.put("entityResolution", resolution == LateSemanticIdentityResolution.EMPTY
+            ? "document-local name + kind; source-verified explicit aliases only"
+            : "document-local typed identity; source-anchored contextual identity reconciliation");
         params.put("acceptedExplicitAliases", supportedAliases.size());
         run.setParameters(params);
         graph.setRunProvenance(run);
@@ -143,9 +162,11 @@ public final class SourceSemanticGraphBuilder {
         Map<String, SourceDocumentSnapshot.Passage> passages = new HashMap<>();
         for (var passage : source.passages()) passages.put(passage.passageId(), passage);
         Map<String, GraphNode> nodesByKey = new LinkedHashMap<>();
-        Map<String, GraphEvidence> evidenceById = new LinkedHashMap<>();
+        Map<String, GraphEvidence> evidenceById = parentGraph == null ? new LinkedHashMap<>()
+            : SemanticGraphRefinement.seedEvidence(parentGraph, source, passages, runId);
         Map<String, GraphEdge> assertionByKey = new LinkedHashMap<>();
         int duplicateAssertionsConsolidated = 0;
+        List<Map<String, Object>> unresolvedSelfAssertions = new ArrayList<>();
         long[] nodeNumber = {1L};
         long relationNumber = 1;
 
@@ -159,8 +180,11 @@ public final class SourceSemanticGraphBuilder {
 
         for (Mention mention : mentions) {
             checkQuoteParts(passages, mention.quote(), mention.quoteParts(), mention.sourceWindowId());
-            GraphNode node = node(source, nodesByKey, nodeNumber,
-                canonicalName(canonicalNames, mention.name(), mention.kind()), mention.kind());
+            checkCancelled(cancelled);
+            var identity = resolution.identity(mention.name(), mention.kind(), mention.sourceWindowId(),
+                mention.passageId(), mention.quote(), canonicalNames);
+            GraphNode node = node(source, nodesByKey, nodeNumber, identity);
+            if (resolution != LateSemanticIdentityResolution.EMPTY) rememberName(node, mention.name());
             if (mention.sourceWindowId() != null) {
                 @SuppressWarnings("unchecked")
                 List<String> windows = (List<String>) node.getProperties().computeIfAbsent(
@@ -186,15 +210,45 @@ public final class SourceSemanticGraphBuilder {
             String subjectKind = "SUBCLASS_OF".equals(predicate) ? "CLASS" : claim.subjectKind();
             String objectKind = ("INSTANCE_OF".equals(predicate) || "SUBCLASS_OF".equals(predicate))
                 ? "CLASS" : claim.objectKind();
-            GraphNode subject = node(source, nodesByKey, nodeNumber,
-                canonicalName(canonicalNames, claim.subject(), subjectKind), subjectKind);
-            GraphNode object = node(source, nodesByKey, nodeNumber,
-                canonicalName(canonicalNames, claim.object(), objectKind), objectKind);
+            checkCancelled(cancelled);
+            var subjectIdentity = resolution.identity(claim.subject(), subjectKind, claim.sourceWindowId(),
+                claim.passageId(), claim.quote(), canonicalNames);
+            var objectIdentity = resolution.identity(claim.object(), objectKind, claim.sourceWindowId(),
+                claim.passageId(), claim.quote(), canonicalNames);
+            GraphNode subject = node(source, nodesByKey, nodeNumber, subjectIdentity);
+            GraphNode object = node(source, nodesByKey, nodeNumber, objectIdentity);
+            if (resolution != LateSemanticIdentityResolution.EMPTY) {
+                rememberName(subject, claim.subject());
+                rememberName(object, claim.object());
+            }
             List<String> evidenceIds = new ArrayList<>(claim.quoteParts().size());
             for (QuotePart part : claim.quoteParts()) {
                 GraphEvidence evidence = evidence(source, passages.get(part.passageId()),
                     part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), claim.sourceWindowId(), runId, evidenceById);
                 evidenceIds.add(evidence.getEvidenceId());
+            }
+            if (resolution != LateSemanticIdentityResolution.EMPTY) {
+                for (GraphNode endpoint : List.of(subject, object)) {
+                    appendProperty(endpoint, "endpointEvidenceIds", evidenceIds);
+                    if (claim.sourceWindowId() != null) appendProperty(endpoint, "sourceWindowIds", List.of(claim.sourceWindowId()));
+                    appendProperty(endpoint, "supportingExtractionStages", List.of(claim.extractionStage()));
+                }
+            }
+            if (resolution != LateSemanticIdentityResolution.EMPTY && subject.getEntityID().equals(object.getEntityID())) {
+                // Keep the reported evidence and source provenance without creating
+                // a relationship whose endpoint referents could not be distinguished.
+                Map<String, Object> note = new LinkedHashMap<>();
+                note.put("entityId", subject.getEntityID());
+                note.put("subject", claim.subject());
+                note.put("object", claim.object());
+                note.put("predicate", predicate);
+                note.put("extractionStage", claim.extractionStage());
+                note.put("sourceWindowId", claim.sourceWindowId());
+                note.put("evidenceIds", List.copyOf(evidenceIds));
+                note.put("llmReviewFlagged", claim.llmReviewFlagged());
+                unresolvedSelfAssertions.add(note);
+                subject.getProperties().put("identityContextReviewRecommended", true);
+                continue;
             }
             // Exact SPO duplicates across local, linking and enrichment passes
             // are ONE assertion, with every independently reported evidence ID.
@@ -267,25 +321,83 @@ public final class SourceSemanticGraphBuilder {
         }
         // Alias provenance is separate from the factual claims it may help reconcile.
         // Only verified aliases have exact original quote coordinates.
+        List<Map<String, Object>> unresolvedInitialAliases = new ArrayList<>();
         for (SupportedAlias alias : supportedAliases) {
+            checkCancelled(cancelled);
             checkQuoteParts(passages, alias.quote(), alias.quoteParts(), null);
-            GraphNode node = node(source, nodesByKey, nodeNumber,
-                alias.canonical(), alias.kind());
-            @SuppressWarnings("unchecked")
-            List<String> aliasNames = (List<String>) node.getProperties().computeIfAbsent(
-                "sourceVerifiedAliases", ignored -> new ArrayList<String>());
-            if (!aliasNames.contains(alias.alias())) aliasNames.add(alias.alias());
-            @SuppressWarnings("unchecked")
-            List<String> aliasEvidenceIds = (List<String>) node.getProperties().computeIfAbsent(
-                "identityEvidenceIds", ignored -> new ArrayList<String>());
+            List<String> aliasEvidenceIds = new ArrayList<>();
             for (QuotePart part : alias.quoteParts()) {
                 GraphEvidence item = evidence(source, passages.get(part.passageId()),
                     part.quote(), part.offsetWithinPassage(), part.sourceBlockId(), null, runId, evidenceById);
-                if (!aliasEvidenceIds.contains(item.getEvidenceId())) {
-                    aliasEvidenceIds.add(item.getEvidenceId());
+                if (!aliasEvidenceIds.contains(item.getEvidenceId())) aliasEvidenceIds.add(item.getEvidenceId());
+            }
+            GraphNode target;
+            if (resolution == LateSemanticIdentityResolution.EMPTY) {
+                target = node(source, nodesByKey, nodeNumber, new LateSemanticIdentityResolution.Identity(
+                    alias.canonical(), alias.kind(), null, false));
+            } else {
+                String canonicalKey = nameKey(alias.canonical(), alias.kind());
+                String originalKey = nameKey(alias.alias(), alias.kind());
+                Set<String> candidateKeys = new HashSet<>();
+                for (var entry : resolution.assignments.entrySet()) {
+                    var occurrence = entry.getKey();
+                    String key = nameKey(occurrence.name(), occurrence.kind());
+                    if (canonicalKey.equals(key) || originalKey.equals(key)) candidateKeys.add(entry.getValue().key());
+                }
+                target = candidateKeys.size() == 1 ? nodesByKey.get(candidateKeys.iterator().next()) : null;
+            }
+            if (target == null) {
+                Map<String, Object> note = new LinkedHashMap<>();
+                note.put("alias", alias.alias()); note.put("canonical", alias.canonical());
+                note.put("kind", alias.kind()); note.put("evidenceIds", List.copyOf(aliasEvidenceIds));
+                note.put("reason", "Initial alias cannot be assigned to one resolved contextual identity");
+                unresolvedInitialAliases.add(note);
+                continue;
+            }
+            appendProperty(target, "sourceVerifiedAliases", List.of(alias.alias()));
+            appendProperty(target, "identityEvidenceIds", aliasEvidenceIds);
+            target.getProperties().put("identityReviewStatus", "UNREVIEWED");
+        }
+        // Decision quotes are independently anchored for attribution only. They
+        // do not turn LLM decisions into human-verified identity judgments.
+        if (resolution != LateSemanticIdentityResolution.EMPTY) {
+            List<Map<String, Object>> decisionAudit = new ArrayList<>();
+            Map<String, List<String>> evidenceByRef = new HashMap<>();
+            for (var decision : resolution.evidence) {
+                checkCancelled(cancelled);
+                for (String ref : List.of(decision.leftRef(), decision.rightRef())) {
+                    GraphNode target = nodesByKey.get(resolution.refs.get(ref).key());
+                    List<QuotePart> parts = ref.equals(decision.leftRef()) ? decision.leftParts() : decision.rightParts();
+                    List<String> ids = new ArrayList<>();
+                    for (QuotePart part : parts) {
+                        GraphEvidence item = evidence(source, passages.get(part.passageId()), part.quote(),
+                            part.offsetWithinPassage(), part.sourceBlockId(), null, runId, evidenceById);
+                        ids.add(item.getEvidenceId());
+                    }
+                    if (target != null) {
+                        appendProperty(target, "identityEvidenceIds", ids);
+                        target.getProperties().put("identityReviewStatus", "UNREVIEWED");
+                    }
+                    List<String> refEvidence = evidenceByRef.computeIfAbsent(ref, unused -> new ArrayList<>());
+                    for (String id : ids) if (!refEvidence.contains(id)) refEvidence.add(id);
                 }
             }
-            node.getProperties().put("identityReviewStatus", "UNREVIEWED");
+            for (Map<String, Object> original : resolution.audit) {
+                Map<String, Object> note = new LinkedHashMap<>(original);
+                for (String side : List.of("left", "right")) {
+                    String ref = (String) original.get(side + "Ref");
+                    var identity = resolution.refs.get(ref);
+                    GraphNode target = identity == null ? null : nodesByKey.get(identity.key());
+                    if (target != null) note.put(side + "EntityId", target.getEntityID());
+                    note.put(side + "IdentityEvidenceIds", List.copyOf(evidenceByRef.getOrDefault(ref, List.of())));
+                }
+                decisionAudit.add(note);
+            }
+            params.putAll(resolution.metrics);
+            params.put("lateIdentityAudit", decisionAudit);
+            params.put("lateIdentityUnresolvedInitialAliases", unresolvedInitialAliases);
+            params.put("lateIdentityUnresolvedSelfAssertions", unresolvedSelfAssertions);
+            params.put("lateIdentityUnresolvedSelfAssertionCount", unresolvedSelfAssertions.size());
         }
         // Different explicit kinds for the same normalized spelling are NOT
         // sufficient proof of identity; keep both nodes and mark for review.
@@ -330,18 +442,21 @@ public final class SourceSemanticGraphBuilder {
             if (!onlyCycles) throw new IllegalStateException("Extracted graph violates semantic contract: " + problems);
             params.put("hierarchyCycleWarnings", problems);
         }
-        SemanticGraphInitialLayout.assign(graph, () -> false);
+        SemanticGraphInitialLayout.assign(graph, cancelled);
+        checkCancelled(cancelled);
         return graph;
     }
 
     private static GraphNode node(SourceDocumentSnapshot source, Map<String, GraphNode> nodes,
-                                  long[] number, String name, String kind) {
+                                  long[] number, LateSemanticIdentityResolution.Identity identity) {
+        String name = identity.name();
+        String kind = identity.kind();
         if (name == null || name.isBlank() || name.length() > 160 || kind == null || kind.isBlank()) {
             throw new IllegalArgumentException("Entity name and kind required");
         }
         String canonicalKind = kind.strip().toUpperCase(Locale.ROOT);
         String normalized = normalizeName(name);
-        String key = nameKey(name, canonicalKind);
+        String key = identity.key();
         GraphNode existing = nodes.get(key);
         if (existing != null) {
             @SuppressWarnings("unchecked")
@@ -352,8 +467,14 @@ public final class SourceSemanticGraphBuilder {
         }
         return nodes.computeIfAbsent(key, ignored -> {
             GraphNode result = new GraphNode();
-            result.setEntityID(SourceDocumentIdentity.structuralId("entity",
-                source.documentId(), canonicalKind, normalized));
+            result.setEntityID(identity.discriminator() == null
+                ? SourceDocumentIdentity.structuralId("entity", source.documentId(), canonicalKind, normalized)
+                : SourceDocumentIdentity.structuralId("entity", source.documentId(), canonicalKind,
+                    normalized, identity.discriminator()));
+            if (identity.discriminator() != null) result.getProperties().put("identityContextDiscriminator", identity.discriminator());
+            if (identity.reviewRecommended()) result.getProperties().put("identityContextReviewRecommended", true);
+            if (identity.scope() != null) result.getProperties().put("identityContextScope", identity.scope());
+            if (identity.provisional()) result.getProperties().put("identityContextProvisional", true);
             result.setIdentity(number[0]++);
             result.setNodeKind(canonicalKind);
             result.getLabels().add(canonicalKind);
@@ -363,6 +484,21 @@ public final class SourceSemanticGraphBuilder {
             result.getProperties().put("reviewStatus", "UNREVIEWED");
             return result;
         });
+    }
+
+    private static void checkCancelled(BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new CancellationException();
+    }
+
+    private static void rememberName(GraphNode node, String name) {
+        appendProperty(node, "observedNames", List.of(name.strip()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void appendProperty(GraphNode node, String key, List<String> values) {
+        List<String> items = (List<String>) node.getProperties().computeIfAbsent(key,
+            unused -> new ArrayList<String>());
+        for (String value : values) if (!items.contains(value)) items.add(value);
     }
 
     static String nameKey(String name, String kind) {
@@ -382,10 +518,6 @@ public final class SourceSemanticGraphBuilder {
             normalized = normalized.substring(1, normalized.length() - 1).strip();
         }
         return normalized;
-    }
-
-    private static String canonicalName(Map<String, String> aliases, String name, String kind) {
-        return aliases.getOrDefault(nameKey(name, kind), name);
     }
 
     private static void checkAnchor(Map<String, SourceDocumentSnapshot.Passage> passages,
@@ -438,10 +570,9 @@ public final class SourceSemanticGraphBuilder {
         }
     }
 
-    private static GraphEvidence evidence(SourceDocumentSnapshot source,
-            SourceDocumentSnapshot.Passage passage, String quote, int offset, String sourceBlockId,
-            String sourceWindowId, String runId, Map<String, GraphEvidence> byId) {
-        String evidenceId = passage == null
+    static String evidenceKey(SourceDocumentSnapshot source, SourceDocumentSnapshot.Passage passage,
+            String quote, int offset, String sourceWindowId, String runId) {
+        return passage == null
             ? SourceDocumentIdentity.structuralId("semantic-window-evidence", source.documentId(), source.documentRevision(),
                 runId, sourceWindowId, quote == null ? "" : quote)
             : sourceWindowId == null || offset >= 0
@@ -449,6 +580,12 @@ public final class SourceSemanticGraphBuilder {
                     Integer.toString(offset), quote == null ? "" : quote)
                 : SourceDocumentIdentity.structuralId("semantic-evidence", passage.passageId(),
                     Integer.toString(offset), quote == null ? "" : quote, sourceWindowId);
+    }
+
+    private static GraphEvidence evidence(SourceDocumentSnapshot source,
+            SourceDocumentSnapshot.Passage passage, String quote, int offset, String sourceBlockId,
+            String sourceWindowId, String runId, Map<String, GraphEvidence> byId) {
+        String evidenceId = evidenceKey(source, passage, quote, offset, sourceWindowId, runId);
         GraphEvidence located = byId.get(evidenceId);
         if (located != null) {
             if (located.getSourceBlockId() == null && sourceBlockId != null) {

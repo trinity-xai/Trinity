@@ -28,6 +28,7 @@ import edu.jhuapl.trinity.javafx.components.hyperdrive.EmbeddingBatchResponseVal
 import edu.jhuapl.trinity.javafx.components.hyperdrive.BatchRequestManager;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.SemanticLocalBatchExecutor;
 import edu.jhuapl.trinity.data.graph.construction.source.SemanticExtractionProgress;
+import edu.jhuapl.trinity.data.graph.construction.source.SemanticExtractionCheckpoint;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.CaptionChooserBox;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.ChooseCaptionsTask;
 import edu.jhuapl.trinity.javafx.components.hyperdrive.HyperdriveTask.REQUEST_STATUS;
@@ -2196,10 +2197,6 @@ public class HyperdrivePane extends LitPathPane {
                 available.putIfAbsent(key, source);
             }
         }
-        if (available.isEmpty()) {
-            notifyTerminalWarning("Import and select a text/PDF document in Hyperdrive first", scene);
-            return;
-        }
         Pane overlay = App.getAppPathPaneStack();
         if (overlay == null) {
             notifyTerminalWarning("The Trinity floating pane desktop is unavailable", scene);
@@ -2246,16 +2243,17 @@ public class HyperdrivePane extends LitPathPane {
             notifyTerminalWarning("Finish the current Hyperdrive text operation before extraction", scene);
             return;
         }
-        String model = currentChatModel;
+        final KnowledgeGraphExtractionConfig config = run.config();
+        final SourceDocumentSnapshot selectedSource = run.source();
+        final boolean diagnostic = run.diagnostic();
+        final int requests = SourceSemanticExtractionEngine.remainingRequestCount(selectedSource, config, run.input());
+        final String model = run.input() != null && requests == 0 && run.input().originalModel() != null
+            ? run.input().originalModel() : currentChatModel;
         if (model == null || model.isBlank()) {
             notifyTerminalWarning("Select a Chat Model in Hyperdrive Services first", scene);
             return;
         }
-        final KnowledgeGraphExtractionConfig config = run.config();
-        final SourceDocumentSnapshot selectedSource = run.source();
-        final boolean diagnostic = run.diagnostic();
-        final int requests = SourceSemanticExtractionEngine.requestCount(selectedSource, config);
-        if (requests == 0) {
+        if (selectedSource.passages().isEmpty()) {
             notifyTerminalWarning("The source has no extractable passages", scene);
             return;
         }
@@ -2265,6 +2263,13 @@ public class HyperdrivePane extends LitPathPane {
         final int extractionMaxInFlight = maxInFlightBatches;
         final long extractionRequestDelay = requestDelay;
         final AtomicReference<SemanticExtractionProgress.Snapshot> latestRequestProgress = new AtomicReference<>();
+        final var pendingCheckpoints = new java.util.concurrent.ConcurrentLinkedQueue<SemanticExtractionCheckpoint>();
+        final Runnable deliverCheckpoints = () -> {
+            SemanticExtractionCheckpoint checkpoint;
+            while ((checkpoint = pendingCheckpoints.poll()) != null) {
+                if (knowledgeExtractionPane != null) knowledgeExtractionPane.checkpointAvailable(checkpoint);
+            }
+        };
         // Freeze the choice for this extraction run; future GUI changes apply to new runs.
         final String extractionReasoningEffort = chatReasoningEffort;
         final AtomicReference<SourceSemanticExtractionEngine.Diagnostic> diagnosticOutcome =
@@ -2435,7 +2440,7 @@ public class HyperdrivePane extends LitPathPane {
                             outcome.acceptedRelations(), outcome.rejectedRecords(), outcome.whitespaceRecovered());
                         return null; // Diagnostic mode must never publish a partial graph.
                     }
-                    return SourceSemanticExtractionEngine.extract(selectedSource, model,
+                    return SourceSemanticExtractionEngine.execute(selectedSource, model,
                         config, responder, this::isCancelled, counts -> {
                             LOG.warn("Knowledge extraction VALIDATED request={}/{}, entities={}, claims={}, rejected={}, whitespaceRecovered={}",
                                 counts.completedRequests(),
@@ -2455,7 +2460,12 @@ public class HyperdrivePane extends LitPathPane {
                             // Task update methods coalesce background notifications on the FX thread.
                             updateProgress(snapshot.overallProgress(), 1.0);
                             updateMessage(snapshot.message());
-                        });
+                        }, run.input(), checkpoint -> {
+                            pendingCheckpoints.add(checkpoint);
+                            Platform.runLater(() -> {
+                                if (knowledgeExtractionTask == this) deliverCheckpoints.run();
+                            });
+                        }, extractionReasoningEffort);
                 } finally {
                     for (var active : outstanding) active.cancel(true);
                     outstanding.clear();
@@ -2486,6 +2496,7 @@ public class HyperdrivePane extends LitPathPane {
         });
         task.setOnSucceeded(e -> {
             if (knowledgeExtractionTask != task) return;
+            deliverCheckpoints.run();
             finishKnowledgeExtractionTask(task);
             if (diagnostic) {
                 SourceSemanticExtractionEngine.Diagnostic outcome = diagnosticOutcome.get();
@@ -2520,6 +2531,7 @@ public class HyperdrivePane extends LitPathPane {
         });
         task.setOnFailed(e -> {
             if (knowledgeExtractionTask != task) return;
+            deliverCheckpoints.run();
             finishKnowledgeExtractionTask(task);
             Throwable failure = task.getException();
             // Jackson/REST exceptions can contain raw document/model text. Never log their stack/body here.
@@ -2532,6 +2544,7 @@ public class HyperdrivePane extends LitPathPane {
         });
         task.setOnCancelled(e -> {
             if (knowledgeExtractionTask != task) return;
+            deliverCheckpoints.run();
             finishKnowledgeExtractionTask(task);
             if (knowledgeExtractionPane != null) knowledgeExtractionPane.executionCancelled(latestRequestProgress.get());
             notifyTerminalWarning(diagnostic ? "Knowledge extraction diagnostic cancelled"

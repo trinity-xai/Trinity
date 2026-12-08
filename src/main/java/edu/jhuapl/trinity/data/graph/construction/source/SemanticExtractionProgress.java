@@ -13,7 +13,7 @@ import java.util.function.Consumer;
 /** Run-scoped request lifecycle. All snapshots are immutable and published in state order. */
 public final class SemanticExtractionProgress {
     private static final Logger LOG = LoggerFactory.getLogger(SemanticExtractionProgress.class);
-    public enum State { QUEUED, STARTED, RESPONSE_RECEIVED, VALIDATED, FAILED, CANCELLED }
+    public enum State { QUEUED, STARTED, RESPONSE_RECEIVED, RETRY_PENDING, VALIDATED, FAILED, CANCELLED }
     public enum Status { NOT_STARTED, RUNNING, COMPLETED, FAILED, CANCELLED }
     public record Snapshot(String runId, String phase, Status status, int phaseNumber,
                            int phaseCount, int planned, int completed, int active, int queued,
@@ -56,9 +56,12 @@ public final class SemanticExtractionProgress {
     public synchronized String runId() { return runId; }
     /** Later review planning can determine the exact request count without changing phase weights. */
     public synchronized void setTotalPlanned(int count) {
+        setTotalPlanned(count, true);
+    }
+    public synchronized void setTotalPlanned(int count, boolean finalPlan) {
         if (terminal) return;
         totalPlanned = count;
-        totalPlanFinal = true;
+        totalPlanFinal = finalPlan;
         if (phaseNumber > 0) publish();
     }
     public synchronized void begin(String phase, List<String> ids) {
@@ -88,8 +91,15 @@ public final class SemanticExtractionProgress {
         publish();
     }
     public synchronized int retryAttempts() { return retryAttempts; }
+    /** A completed response awaits its one bounded enrichment retry. It is not in flight. */
+    public synchronized void retryPending(String id) {
+        if (terminal || states.get(id) != State.RESPONSE_RECEIVED) return;
+        states.put(id, State.RETRY_PENDING);
+        starts.remove(id);
+        publish();
+    }
     public synchronized void retry(String id) {
-        if (terminal || states.get(id) != State.RESPONSE_RECEIVED)
+        if (terminal || (states.get(id) != State.RETRY_PENDING && states.get(id) != State.RESPONSE_RECEIVED))
             throw new IllegalStateException("Cannot retry an inactive semantic batch");
         retryAttempts++;
         states.put(id, State.QUEUED);
@@ -143,7 +153,7 @@ public final class SemanticExtractionProgress {
             .map(Map.Entry::getKey).toList();
         if (!cancelled && active.size() == 1 && !states.containsValue(State.FAILED))
             states.put(active.get(0), State.FAILED);
-        states.replaceAll((id, state) -> state == State.QUEUED || isActive(state)
+        states.replaceAll((id, state) -> state == State.QUEUED || state == State.RETRY_PENDING || isActive(state)
             ? State.CANCELLED : state);
         LOG.warn("Semantic phase {} run={} phase={} elapsedMs={}", status, runId, phase, elapsed(phaseStart));
         publish();
@@ -160,7 +170,7 @@ public final class SemanticExtractionProgress {
             .map(Map.Entry::getKey).toList();
         for (State state : states.values()) switch (state) {
             case VALIDATED -> completed++;
-            case QUEUED -> queued++;
+            case QUEUED, RETRY_PENDING -> queued++;
             case FAILED -> failed++;
             case CANCELLED -> cancelled++;
             default -> { }

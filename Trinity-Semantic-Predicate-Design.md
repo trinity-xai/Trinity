@@ -1,7 +1,7 @@
 # Trinity XAI — Semantic Predicate Design and Pipeline Integration
 
 **Catalog:** `TRINITY_SEMANTIC_PREDICATES_V2`  
-**Implementation:** Semantic extraction with typed Jackson response handling  
+**Implementation:** Semantic extraction with typed Jackson response handling; M3.0/3A mechanically runtime exercised; M3C/M3D source delta prepared, integrated build/runtime pending; V2 catalog unchanged  
 **Audience:** Developers implementing document extraction, semantic graph construction, graph analysis and Context Graph visualization.
 
 ## 1. Purpose and design principles
@@ -195,7 +195,7 @@ The **graph-reading** path supports a wider set of historical/system predicates,
 
 ### 5.2 Entity kinds are not predicates
 
-The source extractor accepts `PERSON`, `ORGANIZATION`, `SYSTEM`, `PLACE`, `CONCEPT`, `EVENT`, `CLASS`, `TECHNIQUE`, and `OTHER`. Identity is based on document-local normalized name and kind, with conservatively verified aliases. A kind is a node category, whereas `INSTANCE_OF` is an evidence-bearing edge to a class node. Do not fabricate one from the other.
+The source extractor accepts `PERSON`, `ORGANIZATION`, `SYSTEM`, `PLACE`, `CONCEPT`, `EVENT`, `CLASS`, `TECHNIQUE`, and `OTHER`. Identity is based on document-local normalized name and kind with conservatively verified initial aliases; the optional M3A overlay adds distinct contextual IDs and source-anchored late alias/scope decisions. Display names need not be unique. A kind is a node category, whereas `INSTANCE_OF` is an evidence-bearing edge to a class node. Do not fabricate one from the other.
 
 Current `GraphPredicateDefinition` supports optional `allowedSubjectNodeKinds` and `allowedObjectNodeKinds`, but the V2 built-in initialization does not populate a comprehensive domain/range matrix. The classification role normalization and review checks in the extraction engine provide the specific `CLASS` constraints. Other endpoint-role distinctions are largely prompt-level semantic requirements, not universal hard-coded Java type constraints. For example, a system-to-event `PARTICIPATES_IN` is not rejected merely because its subject kind is `SYSTEM`.
 
@@ -209,7 +209,8 @@ flowchart TD
     I --> D["3. Context-aware document linking"]
     D --> R["4. Semantic review"]
     R --> E["5. Hierarchy enrichment"]
-    E --> B["6. Final graph construction and validation"]
+    E --> A["5A. Late identity reconciliation"]
+    A --> B["6. Final graph construction and validation"]
     B --> P["7. Publication / Context Graph"]
     C -. "Prompt + allowlist" .-> L
     C -. "Prompt + allowlist" .-> D
@@ -219,7 +220,7 @@ flowchart TD
     C -. "Semantic resolution and indexing" .-> P
 ```
 
-Solid arrows show the current document-wide execution path. Dotted arrows show catalog dependencies, not extra model requests. The current implementation has review **before** enrichment. Late identity reconciliation and a final post-enrichment review are not implemented in the documented phase ordering.
+Solid arrows show the current document-wide execution path. Dotted arrows show catalog dependencies, not extra model requests. The current implementation has review **before** enrichment. The M3A source delta adds optional late identity reconciliation after enrichment. Final post-enrichment review (3B) is deferred; it is not added by this delta.
 
 ### 6.1 Prompt distribution
 
@@ -232,6 +233,7 @@ Solid arrows show the current document-wide execution path. Dotted arrows show c
 | Document linking | `knowledgeGraphLinkingPrompt.txt` | Discover additional assertions using source and existing graph context. |
 | Semantic review | `knowledgeGraphReviewPrompt.txt` | Evaluate existing predicates, propose approved corrections or retirement. |
 | Hierarchy enrichment | `knowledgeGraphEnrichmentPrompt.txt` | Prioritize source-supported taxonomy/classification/composition; allow other V2 predicates. |
+| Late identity reconciliation | `knowledgeGraphLateIdentityPrompt.txt` | Identity decisions only; no new predicates or assertions. |
 | Preparation, graph building and publication | None | Deterministic Java operations. |
 
 Supplemental contracts: `knowledgeGraphLocatorContract.txt` for local/linking/review/enrichment; `knowledgeGraphContextContract.txt` for linking/review/enrichment; `knowledgeGraphReviewContract.txt` prepended for review. These are combined into requests, not separate requests. Editable prompts are loaded from `services/` ahead of classpath fallback under `src/main/resources/edu/jhuapl/trinity/prompts/`. The unused local recovery prompt is not a separate current phase.
@@ -289,7 +291,7 @@ The engine checks exact assertion keys against the retired review set. The key u
 
 ### 6.7 Final graph construction
 
-`SourceSemanticGraphBuilder` constructs the final `GraphDirectedCollection` in Java. It rechecks the predicate allowlist, normalizes classification endpoint kinds, applies accepted alias mappings and resolves nodes. Each unique canonical subject/predicate/object combination becomes an assertion with a stable ID derived from run identity and endpoints. For symmetric `CONNECTED_TO`, sorted endpoint IDs are used for the deduplication key and stable ID. For other predicates, direction remains significant. Distinct predicates on identical endpoints remain separate edges.
+`SourceSemanticGraphBuilder` constructs the final `GraphDirectedCollection` in Java. It rechecks the predicate allowlist and classification endpoint kinds, then resolves nodes using accepted initial aliases or the enabled late occurrence-to-identity overlay. Contextual distinctions persist as distinct IDs. Predicate direction and hierarchy flags are unchanged. Each unique canonical subject/predicate/object combination becomes an assertion with a stable ID derived from run identity and endpoints. For symmetric `CONNECTED_TO`, sorted endpoint IDs are used for the deduplication key and stable ID. For other predicates, direction remains significant. Distinct predicates on identical endpoints remain separate edges.
 
 Exact duplicates consolidate evidence IDs, supporting stages, source window IDs and review flags. Source assertions retain `SOURCE_ASSERTED` origin (attributed to source, not certified true), `UNREVIEWED` status, model, primary extraction stage and evidence references. The builder sets `GraphEdge.startID` to the subject entity ID and `endID` to the object entity ID. The predicate is stored in `GraphRelationship.semantics.predicateId` and also in `GraphRelationship.labels` for existing label/color/filter compatibility.
 
@@ -354,7 +356,7 @@ For general request and graph diagnostics, see the [Developer Guide](Trinity-Cur
 - A predicate may be canonical and still be wrong in context. Direction, scope, necessity, causality, intended versus completed outcome, and correct real-world identity are semantic issues beyond simple ID validation.
 - Same-name/kind entities may conflate components of different systems; differing names may fragment a single entity. These errors can distort both hierarchy and graph topology. Do not indiscriminately merge identities to improve connectivity.
 - The classification role correction is not a full ontology reasoner. Built-in domain/range metadata are not comprehensively populated. Transitivity flags do not materialize inferred edges; acyclicity metadata are predicate/scope-specific.
-- Review currently precedes enrichment; its retirement protection is exact-key based. Late context-aware identity reconciliation and post-enrichment review are possible future improvements, not implemented features. They can reuse the existing graph builder and do not inherently require a predicate catalog revision.
+- Optional review still precedes enrichment; its retirement protection is exact-key based. The M3A source delta adds late context-aware identity reconciliation with conservative bounded candidates and explicit ambiguity handling. It does not change the predicate catalog or guarantee identity accuracy. Post-enrichment review is deferred.
 - Any future approved catalog revision must coordinate canonical IDs, definitions, generated prompt instructions, parser validation, graph serialization/provenance, hierarchy flags, import compatibility, review rules and visualization interpretation. Treat the version as a semantic contract. Do not silently reinterpret historical assertions.
 
 ## 10. Source navigation and documentation scope
@@ -379,3 +381,8 @@ Paths below are relative to `src/main/java/edu/jhuapl/trinity/` in the repositor
 **Documentation scope:** Definitions and implementation behavior are based on the canonical catalog, prompt contracts and semantic extraction code. Examples and usage cautions are explanatory, synthetic illustrations. The catalog version identifies the ontology contract; it is not a certification of the correctness of every assertion. Maintain this reference alongside changes to the source implementation and prompt resources.
 
 Companion references: [Developer Guide](Trinity-Current-Semantic-Pipeline-Developer-Guide.md) and [Prompt Mapping](Trinity-Semantic-Pipeline-Prompt-Mapping.md).
+
+
+### Refinement and checkpoint provenance (M3C/M3D)
+
+Input reconstruction and exact phase resume do not change the finite V2 predicates, direction, symmetry, hierarchy semantics or human-review status. Graph refinement preserves original evidence records and parent lineage but cannot recreate source occurrences already lost during consolidation. Exact checkpoint resume retains the original typed candidates, review audit and retired keys and restores the optional late identity overlay. Neither path authorizes new predicate IDs or independently verified claims.

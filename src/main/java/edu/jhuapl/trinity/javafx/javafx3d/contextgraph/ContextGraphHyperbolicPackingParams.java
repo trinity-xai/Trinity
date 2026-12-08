@@ -6,16 +6,33 @@ import java.util.List;
 public record ContextGraphHyperbolicPackingParams(
         Placement placement, AngularAllocation allocation, double angularSpreadDegrees,
         double siblingGapDegrees, double massInfluence, RadialProfile radialProfile,
-        double radialStep, List<Double> customSteps) {
+        double radialStep, List<Double> customSteps,
+        double classicDistanceScale, double classicAngularScale) {
+
+    public static final double CLASSIC_DISTANCE_LIMIT = 10.0;
+    public static final double CLASSIC_ANGULAR_LIMIT = 5.0;
+    public static final double CLASSIC_SCALE_INCREMENT = 0.05;
+
+    /** Preserve the original construction API and identity geometry. */
+    public ContextGraphHyperbolicPackingParams(Placement placement, AngularAllocation allocation,
+            double angularSpreadDegrees, double siblingGapDegrees, double massInfluence,
+            RadialProfile radialProfile, double radialStep, List<Double> customSteps) {
+        this(placement, allocation, angularSpreadDegrees, siblingGapDegrees, massInfluence,
+            radialProfile, radialStep, customSteps, 1.0, 1.0);
+    }
 
     public enum Placement {
         SEMANTIC_HIERARCHY("Multilevel semantic hierarchy"),
         RELATIONSHIP_AWARE("Relationship-aware communities"),
         SPECTRAL("Spectral community embedding"),
         GRAPH_DISTANCE_RADIAL("Graph-distance radial communities"),
-        STRUCTURAL_BACKBONE("Classic Poincare (4B-A default)");
+        STRUCTURAL_BACKBONE("Classic Poincare (4B-A default)"),
+        CONTEXT_AWARE("Context-Aware Poincare");
         private final String label;
         Placement(String label) { this.label = label; }
+        public boolean usesSignedGeometry() {
+            return this == STRUCTURAL_BACKBONE || this == CONTEXT_AWARE;
+        }
         @Override public String toString() { return label; }
     }
 
@@ -50,6 +67,11 @@ public record ContextGraphHyperbolicPackingParams(
             throw new IllegalArgumentException("Mass influence must be in [0, 1]");
         if (!Double.isFinite(radialStep) || radialStep < 0.15 || radialStep > 2.0)
             throw new IllegalArgumentException("Radial step must be in [0.15, 2.0]");
+        validateClassicScale(classicDistanceScale, CLASSIC_DISTANCE_LIMIT, "Classic distance scale");
+        validateClassicScale(classicAngularScale, CLASSIC_ANGULAR_LIMIT, "Classic angular scale");
+        // Canonicalize signed zero so it does not create duplicate cache entries.
+        if (classicDistanceScale == 0.0) classicDistanceScale = 0.0;
+        if (classicAngularScale == 0.0) classicAngularScale = 0.0;
         customSteps = List.copyOf(customSteps == null ? List.of() : customSteps);
         for (Double value : customSteps) {
             if (value == null || !Double.isFinite(value) || value < 0.05 || value > 4.0)
@@ -57,6 +79,23 @@ public record ContextGraphHyperbolicPackingParams(
         }
         if (radialProfile == RadialProfile.CUSTOM && customSteps.isEmpty())
             throw new IllegalArgumentException("Custom radial profile requires one or more steps");
+    }
+
+    private static void validateClassicScale(double value, double limit, String name) {
+        if (!Double.isFinite(value) || Math.abs(value) > limit)
+            throw new IllegalArgumentException(name + " must be in [-" + limit + ", " + limit + "]");
+    }
+
+    /** Cache geometry by the parameters consumed by its placement only. */
+    ContextGraphHyperbolicPackingParams geometryKey() {
+        if (placement.usesSignedGeometry()) {
+            ContextGraphHyperbolicPackingParams d = defaults();
+            return new ContextGraphHyperbolicPackingParams(placement, d.allocation(),
+                d.angularSpreadDegrees(), d.siblingGapDegrees(), d.massInfluence(),
+                d.radialProfile(), d.radialStep(), d.customSteps(), classicDistanceScale, classicAngularScale);
+        }
+        return new ContextGraphHyperbolicPackingParams(placement, allocation, angularSpreadDegrees,
+            siblingGapDegrees, massInfluence, radialProfile, radialStep, customSteps);
     }
 
     public static ContextGraphHyperbolicPackingParams defaults() {

@@ -18,6 +18,7 @@ public final class ContextGraphEdge3D extends MeshView {
     private final Rotate orientation = new Rotate();
     private final Scale dimensions = new Scale();
     private float radius;
+    private boolean validEndpoints;
     private PhongMaterial baseMaterial;
     private boolean selected;
     private boolean hovered;
@@ -93,10 +94,14 @@ public final class ContextGraphEdge3D extends MeshView {
         return radius;
     }
 
+    /** A collapsed/invalid edge has no drawable cylinder, regardless of disclosure. */
+    public boolean hasValidEndpoints() { return validEndpoints; }
+
     public void setEndpoints(Point3D start, Point3D end) {
         Point3D delta = end.subtract(start);
         double length = delta.magnitude();
-        if (!Double.isFinite(length) || length < 1.0e-6) {
+        validEndpoints = Double.isFinite(length) && length >= 1.0e-6;
+        if (!validEndpoints) {
             setVisible(false);
             return;
         }

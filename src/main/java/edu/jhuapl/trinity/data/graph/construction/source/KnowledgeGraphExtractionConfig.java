@@ -8,28 +8,43 @@ public record KnowledgeGraphExtractionConfig(
         int overlapCharacters,
         int maxEntities,
         int maxRelations,
-        boolean documentWideAnalysis,
+        boolean initialIdentityReconciliation,
+        boolean documentLinking,
         boolean semanticReview,
-        boolean hierarchyEnrichment) {
+        boolean hierarchyEnrichment,
+        boolean lateIdentityReconciliation) {
 
     public enum WindowStrategy { SEMANTIC, FIXED }
 
     public static KnowledgeGraphExtractionConfig defaults() {
         return new KnowledgeGraphExtractionConfig(WindowStrategy.SEMANTIC, 6000, 600, 40, 40,
-            true, true, true);
+            true, true, true, true, true);
     }
 
     /** Preserves existing source integrations using the original five-argument constructor. */
     public KnowledgeGraphExtractionConfig(WindowStrategy strategy, int windowChars,
             int overlap, int entities, int relations) {
-        this(strategy, windowChars, overlap, entities, relations, true, true, true);
+        this(strategy, windowChars, overlap, entities, relations, true, true, true, true, false);
     }
 
     /** Keep existing six-argument UI and integration callers source-compatible. */
     public KnowledgeGraphExtractionConfig(WindowStrategy strategy, int windowChars,
             int overlap, int entities, int relations, boolean documentWide) {
         this(strategy, windowChars, overlap, entities, relations, documentWide,
-            documentWide, documentWide);
+            documentWide, documentWide, documentWide, false);
+    }
+
+    /** Compatibility for the previous independent review/enrichment options. */
+    public KnowledgeGraphExtractionConfig(WindowStrategy strategy, int windowChars,
+            int overlap, int entities, int relations, boolean documentWide,
+            boolean semanticReview, boolean hierarchyEnrichment) {
+        this(strategy, windowChars, overlap, entities, relations, documentWide, documentWide,
+            semanticReview, hierarchyEnrichment, false);
+    }
+
+    /** Legacy aggregate accessor; execution uses the individual phase flags. */
+    public boolean documentWideAnalysis() {
+        return initialIdentityReconciliation || documentLinking;
     }
 
     public KnowledgeGraphExtractionConfig {

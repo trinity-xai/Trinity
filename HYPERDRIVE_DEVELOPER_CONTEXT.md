@@ -157,6 +157,8 @@ Apply `dialogstyles.css` to actual JavaFX dialogs/Alerts where the codebase conv
 
 ### 2.8 Source-grounded semantic knowledge graph extraction
 
+Milestone 3.0 was user-runtime-verified for local-only and local-plus-late configurations; 3A candidate planning, request/response processing, flags and rejection handling executed successfully. Neither controlled example demonstrated an accepted merge or contextual distinction. M3C/M3D source delta prepared; integrated Java 25/JavaFX build, real Jackson serialization round-trip and user runtime verification remain pending. The previously proposed final post-enrichment semantic review (3B) is deferred; the existing optional pre-enrichment semantic review remains unchanged.
+
 The semantic extraction workflow constructs a directed, typed graph from a snapshot of one imported source revision. It is separate from topic discovery and nearest-landmark classification. Multiple graphs may be composed through the existing graph model; do not imply that single-run extraction already performs unrestricted cross-document identity reconciliation.
 
 ```mermaid
@@ -166,11 +168,12 @@ flowchart TD
     C --> D[Context-aware document linking]
     D --> E[Semantic review]
     E --> F[Targeted hierarchy enrichment]
-    F --> G[Deterministic final graph construction]
+    F --> L[Late identity reconciliation]
+    L --> G[Deterministic final graph construction]
     G --> H[Graph publication and Context Graph 3D]
 ```
 
-The diagram shows the implemented full enabled path; optional stages depend on extraction configuration. The current phase responsibilities are:
+The diagram shows the full enabled 3.0/3A source-delta path. Five optional phase checkboxes are independent. Initial identity and linking retain the multiple-window gate; late identity also runs on a single window. Local extraction is mandatory for new source input; final graph construction remains mandatory. The current phase responsibilities are:
 
 | Phase | Responsibility |
 |---|---|
@@ -180,6 +183,7 @@ The diagram shows the implemented full enabled path; optional stages depend on e
 | Document linking | Revisit each window with relevant typed identities, neighboring claims and bounded contextual excerpts. |
 | Semantic review | Partition current claims into contextual batches; validate `CORRECT`, `REMOVE`, `FLAG` and advisory `MERGE_ENTITY` actions before mutation; preserve audit and retired assertion keys. |
 | Hierarchy enrichment | Discover source-supported taxonomy, classification and composition; prevent exact retired assertions from being reintroduced. |
+| Late identity reconciliation | Bounded comparison of source-attributed occurrence pairs after all enabled discovery stages. Validate explicit aliases and contextual distinctions, preserve evidence and flag uncertainty. |
 | Final graph construction | Existing Java builder normalizes identities, consolidates assertions, generates stable IDs, links evidence, indexes hierarchy scopes, validates graph semantics and assigns initial coordinates. No LLM call. |
 | Publication | Publish the completed graph using `GraphEvent.NEW_GRAPHDIRECTED_COLLECTION` and `ApplicationEvent.OPEN_CONTEXT_GRAPH`; no partial graph publication on fatal failure or cancellation. Export is an explicit user action. |
 
@@ -187,9 +191,9 @@ The diagram shows the implemented full enabled path; optional stages depend on e
 
 **Evidence and response handling.** Distinguish independently matched quotations from LLM-reported passage or window attribution. Preserve evidence IDs, source revision, extraction window and available passage provenance; do not invent passage IDs or claim verified quotations without a match. Context-only excerpts do not authorize unsupported claims. Direct typed Jackson binding tolerates incompatible individual field/record shapes where possible, but malformed JSON is fatal; semantic record validation is separate. A nonempty discovery response with all records rejected fails the run. Local JSON retry is not implemented; enrichment has one bounded additional request on a JSON syntax failure. No hidden retries for transport failures, timeouts or cancellation. See the detailed guide for exact failure conditions and the hierarchy-cycle validation exception.
 
-**Scheduling and UI.** Local extraction is concurrent through the existing `BatchRequestManager` and `SemanticLocalBatchExecutor`; linking, review and enrichment remain sequential in the documented baseline. Track logical batches separately from physical attempts. Use `SemanticExtractionProgress` and the existing `KnowledgeGraphExtractionPane` progress indicator/result summary; maintain cancellation and worker/FX boundaries. Do not add a competing scheduler or checkpoint/diagnostic files.
+**Scheduling and UI.** Local extraction is concurrent through the existing `BatchRequestManager` and `SemanticLocalBatchExecutor`; initial identity, linking, review, enrichment and late identity remain sequential in the source delta; review and late-identity batch planning refine request estimates independently. Track logical batches separately from physical attempts. Use `SemanticExtractionProgress` and the existing `KnowledgeGraphExtractionPane` progress indicator/result summary; maintain cancellation and worker/FX boundaries. Do not add a competing scheduler or automatic diagnostic/checkpoint writes. Explicit checkpoint saving is authorized by the user.
 
-**Prompt contracts.** Use `Prompts` to load task templates and supplemental contracts from external `services/` files first, then bundled resources. The primary extraction, identity, linking, review and enrichment prompts map to three typed response DTOs; contracts are appended or prepended to requests rather than sent separately. See the prompt mapping for exact assembly. Keep future prompt changes in resources; the existing inline enrichment syntax-retry suffix is a known inconsistency, not a pattern to extend.
+**Prompt contracts.** Use `Prompts` to load task templates and supplemental contracts from external `services/` files first, then bundled resources. The primary extraction, initial identity, linking, review, enrichment and late identity prompts map to four typed response DTOs; contracts are appended or prepended to requests rather than sent separately. See the prompt mapping for exact assembly. Keep future prompt changes in resources; the existing inline enrichment syntax-retry suffix is a known inconsistency, not a pattern to extend.
 
 Detailed implementation references (read before modifying this workflow):
 
@@ -197,7 +201,26 @@ Detailed implementation references (read before modifying this workflow):
 - [Semantic pipeline prompt mapping](docs/semantic-extraction/Trinity-Semantic-Pipeline-Prompt-Mapping.md)
 - [Semantic predicate design](docs/semantic-extraction/Trinity-Semantic-Predicate-Design.md)
 
-Late identity reconciliation, final review after enrichment and later-phase concurrency remain roadmap work. The current builder is already implemented; do not replace it as a prerequisite for those changes.
+The 3.0/3A source delta retains the existing builder and adds a contextual identity overlay. Final post-enrichment review is deferred; later-phase concurrency remains roadmap work.
+
+## Existing graph refinement and phase checkpoints (Milestones 3C/3D)
+
+Three input paths share the existing extraction engine, managed chat responder, selected phase switches and deterministic final graph builder:
+
+| Input | Local extraction | Remaining processing |
+|---|---|---|
+| New source | Required | Existing five optional phases in their established order |
+| Exported pre-late V2 source graph + matching source | Skipped | Reconstructed inventory; selected optional phases, late identity only by default |
+| Saved semantic checkpoint | Skipped | Only phases strictly after the saved barrier; all optional phases may be disabled for a deterministic rebuild |
+
+`SemanticGraphRefinement` reconstructs mentions from node evidence and one candidate claim per retained edge evidence record. The original graph must be a supported single-document source-asserted V2 export with the same source document ID, revision, passage/window manifest and original window configuration. It rejects incompatible or already late-reconciled graphs, which should use their exact checkpoints instead. Existing verified alias mappings are recovered only where the retained matched evidence supports the original mapping. It cannot reconstruct the original discarded candidates, occurrence spellings, contributor-stage associations or exact retired-assertion keys. Enabling enrichment on reconstructed graph input can therefore reintroduce an assertion removed by the parent execution. The imported graph is never modified. Reconstructed claims carry `IMPORTED_GRAPH_REFINEMENT` stage markers; inherited evidence retains original IDs and source attribution. Parent graph identity, original evidence associations, node/edge properties and run provenance are retained in lineage; reconstructed results may be larger. This is not exact pipeline replay.
+
+`SemanticExtractionCheckpoint` is a distinct versioned typed JSON format (`TrinitySemanticExtractionCheckpoint`, version 1, canonical V2 catalog). It retains the immutable original source snapshot, literal planned windows, window configuration, ordered typed mention and claim candidates, verified aliases, review audit and retired keys, prior execution segments, and the serialized late identity overlay (when saved after late reconciliation). A graph-refinement checkpoint also retains the parent graph for lineage. A loaded checkpoint restores the saved window planning and disables earlier phases; targets and remaining phase choices can change. It stores validated state at complete phase barriers only, not individual in-flight requests or partially applied phases. Checkpoint resume uses the original candidate records rather than reconstructing them from final nodes/edges. Historical model/settings/request counts are separate from the new execution counters. A post-late checkpoint restores the identity overlay without another model request. Changing the model for an enabled later phase is permitted; historical and current contributors are not all attributed to the current model. Exact checkpoint input does not imply deterministic independent LLM output.
+
+`KnowledgeGraphExtractionPane` provides the **Extraction Input** menu (new source, refine exported graph JSON, resume checkpoint), phase gating and a completed-phase checkpoint selector in Progress & Results. Native file choosers and background tasks perform explicit load/save. The source snapshot is embedded in checkpoint JSON; the file contains source text and must be handled as source data. No automatic files, diagnostic snapshots, checkpoint directories or raw-content logs are created. Completed barriers stay available in memory when a later phase fails/cancels; all-or-nothing graph publication remains. Checkpoints are not an alternative graph-import format. Use Hyperdrive's extraction workspace, not Context Graph drag-and-drop, to resume.
+
+Manual acceptance: run a small local-only source; save the LOCAL checkpoint; reload it and disable all optional phases; verify zero new LLM requests, identical semantic nodes/edges/evidence associations for unchanged model/input, and no extra graph publication on failure. Reload the same checkpoint with only late identity enabled; compare against the zero-request control. Save/reload a late-identity checkpoint and confirm zero-request rebuild preserves contextual IDs and all retained decision evidence. For refinement, select the original source, load a matching pre-late graph, rebuild with all optional phases off first, then enable only late identity. Check parent evidence IDs, lineage, correct current request counts, rejection of a mismatched source, and preservation of the original graph. Checkpoint format/runtime serialization is not yet verified in the integrated build. No unit tests are supplied.
+
 
 ---
 
@@ -321,10 +344,10 @@ The source-grounded extraction pipeline has completed runtime validation through
 - Chat summaries are based on a small set of representative excerpts, not necessarily every cluster member.
 - Topic discovery results/experiments are not yet described as having durable, first-class persistence. Treat a persistent Topic Discovery Result model as a roadmap proposal until verified in the current tree.
 - Clustering method quality varies by data and parameters. Density-based methods may label points as noise; K-Means will still partition mixed semantic content if asked to produce a fixed number of groups.
-- Initial alias reconciliation is bounded; later identities are not reviewed by that pass. Normalized name/kind grouping can fragment aliases or conflate contextual homonyms.
-- Enrichment follows semantic review; new enrichment claims receive programmatic validation but no subsequent LLM review. Moving review must preserve the retired-assertion protection or establish an approved replacement.
+- Initial alias reconciliation is bounded. M3A adds a later bounded occurrence inventory and candidate pass; candidate retrieval is not exhaustive and unresolved homonyms/aliases remain possible. Do not claim source-verified identity solely from LLM interpretation.
+- Enrichment follows optional semantic review; new enrichment claims receive programmatic validation and late identity handling, not a subsequent semantic relationship review. 3B is deferred; when review is disabled its retired-assertion set is empty.
 - LLM-reported evidence attribution does not prove that quotations or claims are correct. Strict typed graph validation is not factual verification.
-- Linking, review and enrichment are sequential. No later-phase concurrency or checkpoint/resume is implemented in this baseline.
+- Linking, review, enrichment and late identity are sequential. Later-phase concurrency is not implemented. M3C/M3D add source-matched refinement and explicit phase-level checkpoint/resume; request-level restart is not supported.
 - Topic-summary completion limits may terminate before visible output; the proposed correction must be checked in the current source.
 - Inspect the latest source tree first; do not infer current behavior from stale documentation.
 

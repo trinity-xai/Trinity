@@ -1,12 +1,28 @@
 package edu.jhuapl.trinity.javafx.javafx3d.contextgraph;
 
+import java.util.List;
 import java.util.Locale;
 
 /** Reproducible chart-spacing diagnostics; not a semantic validity score. */
 public record ContextGraphSpatialDiagnostics(int entities, int packedLayers,
         double effectiveStepFactor, double maxChartRadius, int nearBoundaryCount,
         double meanNearestChartDistance, double meanNearestHyperbolicDistance,
-        double linkedTopLevelAngleBefore, double linkedTopLevelAngleAfter) {
+        double linkedTopLevelAngleBefore, double linkedTopLevelAngleAfter,
+        int radialClampCount, List<Integer> radialBins) {
+
+    public ContextGraphSpatialDiagnostics {
+        radialBins = List.copyOf(radialBins);
+    }
+
+    /** Preserve the previous diagnostic API. -1 indicates clamp count not applicable. */
+    public ContextGraphSpatialDiagnostics(int entities, int packedLayers,
+            double effectiveStepFactor, double maxChartRadius, int nearBoundaryCount,
+            double meanNearestChartDistance, double meanNearestHyperbolicDistance,
+            double linkedTopLevelAngleBefore, double linkedTopLevelAngleAfter) {
+        this(entities, packedLayers, effectiveStepFactor, maxChartRadius, nearBoundaryCount,
+            meanNearestChartDistance, meanNearestHyperbolicDistance,
+            linkedTopLevelAngleBefore, linkedTopLevelAngleAfter, -1, List.of());
+    }
 
     /** Preserve the original seven-argument diagnostic constructor. */
     public ContextGraphSpatialDiagnostics(int entities, int packedLayers,
@@ -30,6 +46,15 @@ public record ContextGraphSpatialDiagnostics(int entities, int packedLayers,
                 "%nLinked top-level community mean angle: %.3f -> %.3f rad "
                     + "(weighted, chart-direction proxy; lower is closer)",
                 linkedTopLevelAngleBefore, linkedTopLevelAngleAfter);
+        }
+        if (!radialBins.isEmpty()) {
+            summary += String.format(Locale.ROOT,
+                "%nModel radii [0,.25), [.25,.50), [.50,.75), [.75,.90), [.90,1): %s",
+                radialBins);
+        }
+        if (radialClampCount >= 0) {
+            summary += String.format(Locale.ROOT, "%nModel radial clamps: %d/%d (%.2f%%)",
+                radialClampCount, entities, entities == 0 ? 0.0 : 100.0 * radialClampCount / entities);
         }
         return summary;
     }
