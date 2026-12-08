@@ -34,7 +34,23 @@ class GraphHierarchyIndexTest {
             h.pathsToAncestor("tech", "root", 5, 6));
         assertEquals(1, h.pathsToAncestor("tech", "root", 1, 6).size());
         assertEquals(List.of(), h.pathsToAncestor("tech", "root", 5, 1));
-        assertNull(index.hierarchy("tax:security", "INSTANCE_OF"));
+        // Classification is hierarchical, but does not join the taxonomy index.
+        GraphHierarchy classification = index.hierarchy("tax:security", "INSTANCE_OF");
+        assertNotNull(classification);
+        assertNotSame(h, classification);
+        assertEquals(2, index.inScope("tax:security").size());
+        assertEquals(GraphHierarchyOrientation.SUBJECT_IS_CHILD, classification.orientation());
+        assertEquals(2, classification.nodeCount());
+        assertEquals(1, classification.edgeCount());
+        assertEquals(List.of("tech"), classification.immediateParents("inst"));
+        assertEquals(List.of("inst"), classification.immediateChildren("tech"));
+        assertEquals(List.of("tech"), classification.ancestors("inst"));
+        assertEquals(List.of("inst"), classification.descendants("tech"));
+        assertEquals("e5", classification.linksBetween("inst", "tech").get(0).edgeId());
+        assertFalse(h.containsNode("inst"));
+        assertFalse(classification.containsNode("root"));
+        assertTrue(classification.shortestPathToAncestor("inst", "root").isEmpty());
+        assertFalse(classification.containsCycles());
         assertFalse(h.containsCycles());
         assertTrue(GraphSemanticValidator.validate(graph, GraphSemanticValidator.Mode.STRICT_TYPED)
             .isValid());
