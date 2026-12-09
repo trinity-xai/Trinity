@@ -56,7 +56,13 @@ public final class ContextGraphHyperbolicLayout {
      * The graph model and edge identities are never copied or modified.
      */
     public record LayoutResult(Map<String, double[]> positions, Set<GraphEdge> backboneEdges,
-                               Map<String, Integer> communities, int communityCount) { }
+                               Map<String, Integer> communities, int communityCount,
+                               int radialClampCount) {
+        public LayoutResult(Map<String, double[]> positions, Set<GraphEdge> backboneEdges,
+                            Map<String, Integer> communities, int communityCount) {
+            this(positions, backboneEdges, communities, communityCount, 0);
+        }
+    }
 
     /**
      * Original 4B-A Poincare layout: original single-level weighted detector,
@@ -68,16 +74,25 @@ public final class ContextGraphHyperbolicLayout {
     }
 
     public static LayoutResult originalStructuralLayout(GraphDirectedCollection graph) {
-        return computeInternal(graph, null, true);
+        return originalStructuralLayout(buildClassicScaffold(graph), ContextGraphHyperbolicPackingParams.defaults());
     }
 
     /** Reuse a computed multilevel hierarchy for the experimental layout. */
     public static LayoutResult computedLayout(GraphDirectedCollection graph,
                                                ContextGraphCommunityHierarchy hierarchy) {
-        return computeInternal(graph, hierarchy, false);
+        return embed(buildScaffold(graph, hierarchy, false), 1.0, 1.0);
     }
 
-    private static LayoutResult computeInternal(GraphDirectedCollection graph,
+    static ContextGraphClassicScaffold buildClassicScaffold(GraphDirectedCollection graph) {
+        return buildScaffold(graph, null, true);
+    }
+
+    static LayoutResult originalStructuralLayout(ContextGraphClassicScaffold scaffold,
+            ContextGraphHyperbolicPackingParams params) {
+        return embed(scaffold, params.classicDistanceScale(), params.classicAngularScale());
+    }
+
+    private static ContextGraphClassicScaffold buildScaffold(GraphDirectedCollection graph,
             ContextGraphCommunityHierarchy hierarchy, boolean originalDetector) {
         if (graph == null || graph.getNodes() == null) {
             throw new IllegalArgumentException("Graph and graph nodes are required");
@@ -85,7 +100,8 @@ public final class ContextGraphHyperbolicLayout {
         List<GraphNode> nodes = new ArrayList<>(graph.getNodes());
         nodes.sort(Comparator.comparing(GraphNode::getEntityID));
         int n = nodes.size();
-        if (n == 0) return new LayoutResult(Map.of(), Set.of(), Map.of(), 0);
+        if (n == 0) return new ContextGraphClassicScaffold(List.of(), List.of(), List.of(),
+            List.of(), new int[0], new int[0], new int[0], 0, Set.of(), Map.of(), 0);
 
         Map<String, Integer> index = new HashMap<>(n * 2);
         for (int i = 0; i < n; i++) {
@@ -166,6 +182,7 @@ public final class ContextGraphHyperbolicLayout {
         // hierarchy ancestors over high-degree semantic hubs. No recursion.
         int[] structuralHeight = new int[n];
         for (int pass = 0; pass < MAX_ROOT_HEIGHT_ROUNDS; pass++) {
+            checkCancelled();
             int[] previous = structuralHeight.clone();
             for (OrientedLink link : structuralLinks) {
                 structuralHeight[link.parent] = Math.max(structuralHeight[link.parent],
@@ -230,6 +247,7 @@ public final class ContextGraphHyperbolicLayout {
         List<Integer> breadthOrder = new ArrayList<>(n);
         ArrayDeque<Integer> traversal = new ArrayDeque<>(roots);
         while (!traversal.isEmpty()) {
+            checkCancelled();
             int current = traversal.removeFirst();
             breadthOrder.add(current);
             for (int child : children.get(current)) traversal.addLast(child);
@@ -253,6 +271,7 @@ public final class ContextGraphHyperbolicLayout {
         for (int i = 0; i < n; i++) frequencies.add(null);
         int[] subtreeCommunity = new int[n];
         for (int t = breadthOrder.size() - 1; t >= 0; t--) {
+            checkCancelled();
             int current = breadthOrder.get(t);
             Map<Integer, Integer> counts = new HashMap<>();
             counts.put(community[current], 1);
@@ -283,18 +302,51 @@ public final class ContextGraphHyperbolicLayout {
 
         int maxDepth = 0;
         for (int hop : hops) maxDepth = Math.max(maxDepth, hop);
-        double step = Math.min(1.45, 5.4 / Math.max(1, maxDepth));
+        Set<GraphEdge> backbone = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (GraphEdge edge : parentEdges) if (edge != null) backbone.add(edge);
+        Map<String, Integer> communityOutput = new LinkedHashMap<>(n * 2);
+        for (int i = 0; i < n; i++) communityOutput.put(nodes.get(i).getEntityID(), community[i]);
+        return new ContextGraphClassicScaffold(nodes.stream().map(GraphNode::getEntityID).toList(),
+            roots, breadthOrder, children, parent, subtreeSize, subtreeCommunity, maxDepth,
+            backbone, communityOutput, communityCount);
+    }
+
+    /** Provisional local coordinates (except the unchanged Classic reference component). */
+    static LayoutResult contextualLocalLayout(ContextGraphClassicScaffold scaffold,
+            ContextGraphHyperbolicPackingParams params, int referenceRoot, Set<String> clampedEntities) {
+        return embed(scaffold, params.classicDistanceScale(), params.classicAngularScale(),
+            true, referenceRoot, clampedEntities);
+    }
+
+    private static LayoutResult embed(ContextGraphClassicScaffold scaffold,
+            double distanceScale, double angularScale) {
+        return embed(scaffold, distanceScale, angularScale, false, -1, null);
+    }
+
+    private static LayoutResult embed(ContextGraphClassicScaffold scaffold,
+            double distanceScale, double angularScale, boolean componentLocal,
+            int referenceRoot, Set<String> clampedEntities) {
+        int n = scaffold.entityIds().size();
+        if (n == 0) return new LayoutResult(Map.of(), Set.of(), Map.of(), 0, 0);
+        List<Integer> roots = scaffold.roots();
+        double baseStep = Math.min(1.45, 5.4 / Math.max(1, scaffold.maxDepth()));
+        // Identity settings retain the original floating-point operation order.
+        double step = distanceScale == 1.0 ? baseStep : baseStep * distanceScale;
+        int radialClampCount = 0;
         double[][] positions = new double[n][3];
         double[][] axes = new double[n][3];
         for (int i = 0; i < roots.size(); i++) {
             int root = roots.get(i);
-            axes[root] = fibonacciDirection(i, roots.size());
-            positions[root] = roots.size() == 1
+            // Keep the reference root's exact original Fibonacci direction/index
+            // and radius. Only non-reference components use local coordinates.
+            boolean localRoot = componentLocal && root != referenceRoot;
+            axes[root] = localRoot ? new double[]{1, 0, 0} : fibonacciDirection(i, roots.size());
+            positions[root] = localRoot || roots.size() == 1
                 ? new double[]{0, 0, 0} : multiply(axes[root], 0.12);
         }
-        for (int current : breadthOrder) {
+        for (int current : scaffold.breadthOrder()) {
             checkCancelled();
-            List<Integer> branch = children.get(current);
+            List<Integer> branch = scaffold.children(current);
             if (branch.isEmpty()) continue;
             double[] axis = axes[current];
             double[] auxiliary = Math.abs(axis[1]) < 0.9
@@ -306,13 +358,13 @@ public final class ContextGraphHyperbolicLayout {
             // This changes spatial sectors, never the source graph or tree edges.
             Map<Integer, List<Integer>> groups = new TreeMap<>();
             for (int child : branch) {
-                groups.computeIfAbsent(subtreeCommunity[child], ignored -> new ArrayList<>())
+                groups.computeIfAbsent(scaffold.subtreeCommunity(child), ignored -> new ArrayList<>())
                     .add(child);
             }
             Map<Integer, Long> sectorMass = new HashMap<>();
             for (Map.Entry<Integer, List<Integer>> group : groups.entrySet()) {
                 long mass = 0;
-                for (int child : group.getValue()) mass += subtreeSize[child];
+                for (int child : group.getValue()) mass += scaffold.subtreeSize(child);
                 sectorMass.put(group.getKey(), mass);
             }
             List<Map.Entry<Integer, List<Integer>>> sectors = new ArrayList<>(groups.entrySet());
@@ -321,9 +373,10 @@ public final class ContextGraphHyperbolicLayout {
             int sectorIndex = 0;
             for (Map.Entry<Integer, List<Integer>> sector : sectors) {
                 List<Integer> members = sector.getValue();
-                double[] groupAxis = parent[current] == -1 && roots.size() == 1
+                double[] groupAxis = scaffold.parent(current) == -1
+                        && ((componentLocal && current != referenceRoot) || roots.size() == 1)
                     ? fibonacciDirection(sectorIndex, sectors.size())
-                    : capDirection(axis, u, v, sectorIndex, sectors.size(), 1.48);
+                    : capDirection(axis, u, v, sectorIndex, sectors.size(), scaledAperture(1.48, angularScale));
                 double[] auxiliary2 = Math.abs(groupAxis[1]) < 0.9
                     ? new double[]{0, 1, 0} : new double[]{1, 0, 0};
                 double[] groupU = normalize(cross(groupAxis, auxiliary2));
@@ -332,15 +385,23 @@ public final class ContextGraphHyperbolicLayout {
                     int child = members.get(j);
                     double[] direction = members.size() == 1 ? groupAxis
                         : capDirection(groupAxis, groupU, groupV, j, members.size(),
-                            Math.min(0.72, 0.25 + 0.12 * Math.log1p(members.size())));
+                            scaledAperture(Math.min(0.72, 0.25 + 0.12 * Math.log1p(members.size())), angularScale));
                     double branching = 0.90 + 0.045 * Math.log1p(branch.size())
-                        + 0.025 * Math.log1p(subtreeSize[child]);
+                        + 0.025 * Math.log1p(scaffold.subtreeSize(child));
                     double localNorm = Math.tanh(0.5 * step * branching);
-                    double[] result = ContextGraphHyperbolicMath.add(
-                        positions[current], multiply(direction, localNorm));
+                    // Signed steps are experimental: retain the original branch axes
+                    // but reverse local displacement. Guard tanh saturation at +/-1.
+                    if (distanceScale != 1.0) {
+                        localNorm = Math.copySign(Math.min(Math.abs(localNorm), 1.0 - 1.0e-12), localNorm);
+                    }
+                    double[] result = distanceScale == 0.0 ? positions[current].clone()
+                        : ContextGraphHyperbolicMath.add(positions[current], multiply(direction, localNorm));
                     double norm = Math.sqrt(ContextGraphHyperbolicMath.dot(result, result));
-                    if (norm > MAX_POINCARE_NORM)
+                    if (norm > MAX_POINCARE_NORM) {
+                        radialClampCount++;
+                        if (clampedEntities != null) clampedEntities.add(scaffold.entityIds().get(child));
                         result = multiply(result, MAX_POINCARE_NORM / norm);
+                    }
                     positions[child] = result;
                     // Retain this branch's own orientation. Using the radial
                     // origin-to-position axis was causing the overlapping fans.
@@ -351,14 +412,15 @@ public final class ContextGraphHyperbolicLayout {
         }
 
         Map<String, double[]> output = new LinkedHashMap<>(n * 2);
-        for (int i = 0; i < n; i++) output.put(nodes.get(i).getEntityID(), positions[i]);
-        Set<GraphEdge> backbone = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (GraphEdge edge : parentEdges) if (edge != null) backbone.add(edge);
-        Map<String, Integer> communityOutput = new LinkedHashMap<>(n * 2);
-        for (int i = 0; i < n; i++) communityOutput.put(nodes.get(i).getEntityID(), community[i]);
-        return new LayoutResult(Collections.unmodifiableMap(output),
-            Collections.unmodifiableSet(backbone), Collections.unmodifiableMap(communityOutput),
-            communityCount);
+        for (int i = 0; i < n; i++) output.put(scaffold.entityIds().get(i), positions[i]);
+        return new LayoutResult(Collections.unmodifiableMap(output), scaffold.backboneEdges(),
+            scaffold.communities(), scaffold.communityCount(), radialClampCount);
+    }
+
+    /** Limit magnitude to one spherical cap; negative values reflect lateral directions. */
+    private static double scaledAperture(double original, double scale) {
+        if (scale == 1.0) return original;
+        return Math.copySign(Math.min(Math.PI, original * Math.abs(scale)), scale);
     }
 
     private static void checkCancelled() {
@@ -417,6 +479,9 @@ public final class ContextGraphHyperbolicLayout {
                                          int index, int count, double aperture) {
         double fraction = (index + 0.5) / Math.max(1.0, count);
         double theta = Math.acos(1.0 - fraction * (1.0 - Math.cos(aperture)));
+        // cos(aperture) is even; preserve the signed experiment by reflecting
+        // the sampled lateral direction, not by changing root orientation.
+        if (aperture < 0.0) theta = -theta;
         double azimuth = GOLDEN_ANGLE * index;
         double longitude = Math.cos(theta);
         double lateralU = Math.sin(theta) * Math.cos(azimuth);

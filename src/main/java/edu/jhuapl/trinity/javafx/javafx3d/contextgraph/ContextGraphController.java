@@ -41,6 +41,8 @@ import java.util.Map;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import javafx.scene.text.Font;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /**
@@ -52,6 +54,8 @@ import javafx.scene.text.Font;
  */
 public final class ContextGraphController {
 
+    private static final Logger LOG = LoggerFactory.getLogger(ContextGraphController.class);
+    private static final boolean CG_TIMING = false;
     private final Scene scene;
     private final Group graphLayer = new Group();
     // These groups stay attached to the SubScene for the lifetime of the viewer.
@@ -167,7 +171,7 @@ public final class ContextGraphController {
             if (view != null) view.setVisible(nodeAllowed(node));
         }
         for (Map.Entry<GraphEdge, ContextGraphEdge3D> entry : edgeViews.entrySet()) {
-            entry.getValue().setVisible(edgeAllowed(entry.getKey()));
+            entry.getValue().setVisible(entry.getValue().hasValidEndpoints() && edgeAllowed(entry.getKey()));
         }
         refreshAggregateVisibility();
     }
@@ -220,8 +224,21 @@ public final class ContextGraphController {
     private final Map<ContextGraphCommunityParams,
         Map<ContextGraphHyperbolicPackingParams, ContextGraphCommunityLayoutResult>> layoutCache =
             new LinkedHashMap<>();
+    // Signed layouts use the original graph, not the selected detector or typed
+    // analysis. Keep one graph-scoped, access-ordered geometry cache for them.
+    private static final int MAX_SIGNED_LAYOUT_VARIANTS = 4;
+    private final Map<ContextGraphHyperbolicPackingParams, ContextGraphCommunitySpatialLayout.Result>
+        signedLayoutCache = new LinkedHashMap<>(8, 0.75f, true);
     private ContextGraphHyperbolicPackingParams packingParams =
         ContextGraphHyperbolicPackingParams.defaults();
+    // FX-owned cache; workers capture an immutable scaffold for their active graph.
+    private ContextGraphClassicScaffold classicScaffold;
+    // Graph-scoped, immutable and independent of geometry/community settings.
+    private ContextGraphAffinityModel contextualAffinity;
+    private ContextGraphContextualPlacement.Result appliedContextual;
+    // Keep previously unpositioned meshes hidden until the next display snapshot exists.
+    private boolean displayedContextual;
+    private ContextGraphHyperbolicPackingParams appliedPacking;
     private ContextGraphSpatialDiagnostics spatialDiagnostics;
     private String spatialComparison = "";
     private String partitionComparison = "";
@@ -240,6 +257,8 @@ public final class ContextGraphController {
     public ContextGraphCommunityParams getCommunityParams() { return communityParams; }
     public ContextGraphCommunityHierarchy getCommunityHierarchy() { return communityHierarchy; }
     public ContextGraphHyperbolicPackingParams getPackingParams() { return packingParams; }
+    public double getRadialDistribution() { return radialDistribution; }
+    public double getDisplayedRadialDistribution() { return displayedRadialDistribution; }
     public boolean isCommunityColorDiagnostic() { return communityColorDiagnostic; }
     public ContextGraphCommunityRef resolveCommunity(Node picked) {
         return picked instanceof ContextGraphNode3D view ? pickedCommunities.get(view) : null;
@@ -300,7 +319,9 @@ public final class ContextGraphController {
         }
         String result = getContextNavigationStatus() + "\n" + visible + " derived community connections representing " + represented
             + " original inter-community edges (level " + (aggregation.levelIndex() + 1) + ")."
-            + " All original entities remain visible and selectable."
+            + (appliedContextual != null && projectionMode.isHyperbolic()
+                ? " Unresolved entities remain searchable, but are not spatially positioned."
+                : " All original entities remain visible and selectable.")
             + " Click a summarized connection to reveal its original edges; click again to hide."
             + " Intra-community relationships remain in the source graph but are not drawn"
             + " as inter-community connections.";
@@ -331,6 +352,8 @@ public final class ContextGraphController {
             return "Load a graph and compute its community hierarchy to explore semantic context.";
         int level = Math.max(0, Math.min(communityHierarchy.levels().size() - 1,
             communityDiagnosticLevel));
+        if (isContextuallyUnresolved(selectedNodeId))
+            return "Selected entity has unresolved contextual placement; inspect through Search or switch projection.";
         if (anchor == null) return "Global context | Level " + (level + 1)
             + (selectedNodeId == null ? " | Select an original node to explore."
                 : " | Selected: " + selectedNodeId + " | Choose Explore Community.");
@@ -341,7 +364,8 @@ public final class ContextGraphController {
             + (group + 1) + " (" + size + " entities) | anchor: " + anchor
             + (edgesDisplayed ? " | Showing summarized community relationships"
                 : " | Edges are hidden in Graph Style")
-            + " (original nodes remain visible).";
+            + (appliedContextual != null && projectionMode.isHyperbolic()
+                ? " (unresolved entities remain searchable)." : " (original nodes remain visible).");
     }
 
     /** Move to finer context while retaining the global node cloud and its geometry. */
@@ -367,10 +391,8 @@ public final class ContextGraphController {
         if (!contextEdgeModeHistory.isEmpty())
             setEdgeDisplayMode(contextEdgeModeHistory.pop());
         applyContextNavigationLevel(previous.level());
-        if (!contextFocusHistory.isEmpty()) {
-            double[] oldFocus = contextFocusHistory.pop();
-            if (projectionMode.isHyperbolic()) setHyperbolicFocus(oldFocus);
-        }
+        double[] oldFocus = contextFocusHistory.isEmpty() ? new double[3] : contextFocusHistory.pop();
+        if (projectionMode.isHyperbolic()) setHyperbolicFocus(oldFocus);
         return true;
     }
 
@@ -406,15 +428,88 @@ public final class ContextGraphController {
             || communityStatus.startsWith("Community hierarchy failed")) return communityStatus;
         return communityHierarchy.summary()
             + (spatialDiagnostics == null ? "" : "\n\n" + spatialDiagnostics.summary())
-            + spatialComparison + partitionComparison;
+            + spatialComparison + partitionComparison
+            + (appliedContextual == null ? "" : "\n\n" + appliedContextual.summary());
     }
 
     /** Recompute geometry using the cached community hierarchy, not the detector. */
     public void setPackingParams(ContextGraphHyperbolicPackingParams updated) {
-        if (updated == null || updated.equals(packingParams)) return;
+        setPackingParams(updated, radialDistribution);
+    }
+
+    /** Apply model and display settings together; a display-only change never rebuilds the embedding. */
+    public void setPackingParams(ContextGraphHyperbolicPackingParams updated, double radialExponent) {
+        if (updated == null) return;
+        ContextGraphRadialDisplay.validateExponent(radialExponent);
+        boolean geometryChanged = !updated.geometryKey().equals(packingParams.geometryKey());
+        boolean radialChanged = radialExponent != radialDistribution;
+        boolean retry = communityTask == null && communityStatus.startsWith("Community hierarchy failed");
         packingParams = updated;
-        if (currentGraph != null) prepareBackbone(currentGraph, false);
-        else fireOnRoot(new GraphEvent(GraphEvent.GRAPH_COMMUNITY_HIERARCHY_CHANGED));
+        radialDistribution = radialExponent;
+        if (currentGraph != null && geometryChanged) {
+            prepareBackbone(currentGraph, false);
+        } else if (radialChanged) {
+            // A pending layout consumes the latest display exponent when it completes.
+            // Even after a failed model experiment, do not retry model work for a display-only change.
+            if (communityTask == null && projectionMode.isHyperbolic() && backboneReady
+                && usesAppliedSignedGeometry()) {
+                scheduleProjectionReposition();
+            }
+        } else if (currentGraph != null && retry) {
+            prepareBackbone(currentGraph, false);
+        } else {
+            fireOnRoot(new GraphEvent(GraphEvent.GRAPH_COMMUNITY_HIERARCHY_CHANGED));
+        }
+    }
+
+    private boolean usesAppliedSignedGeometry() {
+        return appliedPacking != null && appliedPacking.placement().usesSignedGeometry();
+    }
+
+    /** Missing contextual positions are never substituted with imported coordinates. */
+    public boolean isContextuallyUnresolved(String id) {
+        return projectionMode.isHyperbolic() && appliedContextual != null
+            && id != null && !hyperbolicCoordinates.containsKey(id);
+    }
+
+    private boolean hasCurrentPosition(String id) {
+        if (isContextuallyUnresolved(id)) return false;
+        return !(displayedContextual || (projectionMode.isHyperbolic() && appliedContextual != null))
+            || projectedDisplayPositions.containsKey(id);
+    }
+
+    public String getContextualPlacementStatus() {
+        if (communityTask != null && packingParams.placement()
+                == ContextGraphHyperbolicPackingParams.Placement.CONTEXT_AWARE)
+            return "Computing contextual placement...";
+        if (appliedContextual != null && projectionMode.isHyperbolic())
+            return appliedContextual.coverage();
+        return "";
+    }
+
+    /** Search and inspection remain available for entities with no supported position. */
+    public String getContextualEntityStatus(String id) {
+        if (!projectionMode.isHyperbolic() || appliedContextual == null || id == null) return "";
+        var basis = appliedContextual.basis().get(id);
+        if (basis == null) return "Unresolved contextual placement (not rendered; use Classic or Euclidean to view)";
+        String status;
+        if (basis.round() == 0) {
+            status = "Reference component";
+        } else {
+            GraphNode anchor = topology.node(basis.strongestTarget());
+            Object name = anchor == null || anchor.getProperties() == null ? null : anchor.getProperties().get("name");
+            status = "Context placement: " + basis.targetEntities() + " candidate target(s), "
+                + basis.targetGroups() + " neighborhood(s), round " + basis.round()
+                + (name == null ? "" : "; strongest target: " + name);
+        }
+        var move = appliedContextual.refinement().moves().get(id);
+        if (move != null) {
+            GraphNode target = topology.node(move.strongestTarget());
+            Object targetName = target == null || target.getProperties() == null ? null : target.getProperties().get("name");
+            status += "; context-refined leaf: " + move.targetCount() + " affinity target(s), explicit neighbor distance preserved"
+                + (targetName == null ? "" : "; strongest leaf affinity: " + targetName);
+        }
+        return status;
     }
 
     /** Diagnostic overrides rendering colors only; category labels/visibility stay intact. */
@@ -520,7 +615,11 @@ public final class ContextGraphController {
 
     /** Explicitly bypass cache, retaining the current settings and original graph. */
     public void recomputeCommunityHierarchy() {
-        if (currentGraph != null) prepareBackbone(currentGraph, true);
+        if (currentGraph == null) return;
+        // An explicit recompute also discards previously cached signed geometry.
+        classicScaffold = null;
+        signedLayoutCache.clear();
+        prepareBackbone(currentGraph, true);
     }
     private Map<String, Integer> relationshipTypeCounts = Map.of();
     private final Set<String> hiddenRelationshipTypes = new HashSet<>();
@@ -599,6 +698,27 @@ public final class ContextGraphController {
     private double[] hyperbolicFocus = {0.0, 0.0, 0.0};
     private long projectionGeneration;
     private AnimationTimer projectionUpdateTimer;
+    private Task<ProjectionDisplayResult> projectionTask;
+    // Display settings are deliberately excluded from the model geometry/cache key.
+    private double radialDistribution = ContextGraphRadialDisplay.IDENTITY;
+    private double displayedRadialDistribution = ContextGraphRadialDisplay.IDENTITY;
+
+    private record ProjectionDisplayResult(Map<String, double[]> positions,
+        int[] centeredBins, int[] displayBins) { }
+
+    /** FX-owned cancellation/generation guard shared by focus, layout and graph changes. */
+    private long invalidateProjectionUpdate() {
+        ++projectionGeneration;
+        if (projectionTask != null) {
+            projectionTask.cancel(true);
+            projectionTask = null;
+        }
+        if (projectionUpdateTimer != null) {
+            projectionUpdateTimer.stop();
+            projectionUpdateTimer = null;
+        }
+        return projectionGeneration;
+    }
 
     // Coordinates are independent of the GraphNode's source vector.
     private final Map<String, double[]> layoutPositions = new HashMap<>();
@@ -645,6 +765,8 @@ public final class ContextGraphController {
         ContextGraphNode3D view = nodeViews.get(entityId);
         if (view != null) view.select();
         refreshNeighborhood();
+        String placementStatus = getContextualEntityStatus(entityId);
+        if (!placementStatus.isEmpty()) report(placementStatus);
         return true;
     }
 
@@ -747,7 +869,7 @@ public final class ContextGraphController {
     /** Only touches already-attached FX edge views; progressive attachments use edgeAllowed. */
     private void applyEdgeVisibilityOnly() {
         for (Map.Entry<GraphEdge, ContextGraphEdge3D> entry : edgeViews.entrySet()) {
-            entry.getValue().setVisible(edgeAllowed(entry.getKey()));
+            entry.getValue().setVisible(entry.getValue().hasValidEndpoints() && edgeAllowed(entry.getKey()));
         }
         refreshAggregateVisibility();
     }
@@ -933,7 +1055,8 @@ public final class ContextGraphController {
     private int filteredAggregateCount(ContextGraphCommunityEdgeBundle connection) {
         int count = 0;
         for (GraphEdge edge : connection.originals()) {
-            if (!hiddenRelationshipTypes.contains(relationshipType(edge)) && edgeLabelVisible(edge)) count++;
+            if (!isContextuallyUnresolved(edge.getStartID()) && !isContextuallyUnresolved(edge.getEndID())
+                && !hiddenRelationshipTypes.contains(relationshipType(edge)) && edgeLabelVisible(edge)) count++;
         }
         return count;
     }
@@ -984,6 +1107,7 @@ public final class ContextGraphController {
             GraphNode node = topology.node(ids.get(i));
             if (node == null) continue;
             double[] position = scaledPosition(node);
+            if (position == null) continue;
             int group = level.communityOf(i);
             for (int k = 0; k < 3; k++) sums[group][k] += position[k];
             counts[group]++;
@@ -1334,8 +1458,9 @@ public final class ContextGraphController {
         for (Map.Entry<ContextGraphCommunityRef, ContextGraphNode3D> entry : communityViews.entrySet()) {
             ContextGraphCommunityRef ref = entry.getKey();
             Point3D point = positions.computeIfAbsent(ref.level(), this::aggregateCentroids)[ref.id()];
-            if (point == null) continue;
             ContextGraphNode3D view = entry.getValue();
+            view.setVisible(point != null);
+            if (point == null) continue;
             view.setTranslateX(point.getX());
             view.setTranslateY(point.getY());
             view.setTranslateZ(point.getZ());
@@ -1363,52 +1488,100 @@ public final class ContextGraphController {
     /** One worker produces communities AND graph-backed topology geometry. */
     private void prepareBackbone(GraphDirectedCollection graph, boolean force) {
         final long generation = ++backboneGeneration;
-        // Any projection animation based on prior coordinates must not continue
-        // while the hierarchy and layout are being replaced.
-        ++projectionGeneration;
-        if (projectionUpdateTimer != null) {
-            projectionUpdateTimer.stop();
-            projectionUpdateTimer = null;
-        }
+        // Stop animations that depend on the model being replaced. A pending
+        // Euclidean transition uses independent coordinates; cancelling it here
+        // can strand nodes and edges in the previous hyperbolic display.
+        if (projectionMode.isHyperbolic()) invalidateProjectionUpdate();
         if (communityTask != null) {
             communityTask.cancel(true);
             communityTask = null;
         }
         final ContextGraphCommunityParams params = communityParams;
-        final ContextGraphHyperbolicPackingParams packing = packingParams;
+        final ContextGraphHyperbolicPackingParams packing = packingParams.geometryKey();
+        final boolean signed = packing.placement().usesSignedGeometry();
+        final boolean contextual = packing.placement()
+            == ContextGraphHyperbolicPackingParams.Placement.CONTEXT_AWARE;
+        final ContextGraphClassicScaffold cachedScaffold = signed ? classicScaffold : null;
+        final ContextGraphAffinityModel cachedAffinity = contextual ? contextualAffinity : null;
         final GraphViewSpecification selectedAnalysis = analysisSpecification;
         if (force) {
             hierarchyCache.remove(params);
             layoutCache.remove(params);
         }
-        ContextGraphCommunityHierarchy cachedHierarchy = hierarchyCache.get(params);
+        final ContextGraphCommunityHierarchy cachedHierarchy = hierarchyCache.get(params);
+        final ContextGraphCommunitySpatialLayout.Result cachedSignedLayout =
+            signed ? signedLayoutCache.get(packing) : null;
         communityStatus = cachedHierarchy == null
             ? "Computing semantic hierarchy and spatial layout..."
             : "Reusing semantic hierarchy; computing spatial layout...";
         Map<ContextGraphHyperbolicPackingParams, ContextGraphCommunityLayoutResult> variants =
             layoutCache.get(params);
-        if (!force && variants != null) {
+        if (cachedSignedLayout != null && cachedHierarchy != null) {
+            LOG.info("Context Graph signed geometry cache hit: {} (distance={}, angle={}); hierarchy reused",
+                packing.placement(), packing.classicDistanceScale(), packing.classicAngularScale());
+            applyCommunityAnalysis(graph, generation, new ContextGraphCommunityLayoutResult(
+                cachedHierarchy, cachedSignedLayout.layout(), cachedSignedLayout.diagnostics(),
+                cachedScaffold, cachedAffinity, cachedSignedLayout.contextualPlacement()), packing);
+            return;
+        }
+        if (!signed && !force && variants != null) {
             ContextGraphCommunityLayoutResult cached = variants.get(packing);
             if (cached != null) {
-                applyCommunityAnalysis(graph, generation, cached);
+                LOG.info("Context Graph layout cache hit: {} (Classic distance={}, angle={})",
+                    packing.placement(), packing.classicDistanceScale(), packing.classicAngularScale());
+                applyCommunityAnalysis(graph, generation, cached, packing);
                 return;
             }
         }
         Task<ContextGraphCommunityLayoutResult> task = new Task<>() {
             @Override protected ContextGraphCommunityLayoutResult call() {
-                GraphAnalysisProjection projection = selectedAnalysis == null ? null
+                long start = System.nanoTime();
+                // With a cached hierarchy, Classic needs only the original graph's scaffold.
+                GraphAnalysisProjection projection = selectedAnalysis == null
+                    || (signed && cachedHierarchy != null) ? null
                     : GraphAnalysisProjection.build(graph, selectedAnalysis, this::isCancelled);
                 if (isCancelled()) return null;
                 ContextGraphCommunityHierarchy hierarchy = cachedHierarchy != null ? cachedHierarchy
                     : projection == null ? ContextGraphCommunityDetection.detect(graph, params)
                         : ContextGraphCommunityDetection.detect(projection, params);
                 if (isCancelled()) return null;
-                ContextGraphCommunitySpatialLayout.Result packed = projection == null
-                    ? ContextGraphCommunitySpatialLayout.compute(graph, hierarchy, packing)
-                    : ContextGraphCommunitySpatialLayout.compute(projection, hierarchy, packing);
+                long hierarchyDone = System.nanoTime();
+                ContextGraphClassicScaffold scaffold = cachedScaffold;
+                if (signed && scaffold == null)
+                    scaffold = ContextGraphHyperbolicLayout.buildClassicScaffold(graph);
                 if (isCancelled()) return null;
+                long scaffoldDone = System.nanoTime();
+                ContextGraphAffinityModel affinity = cachedAffinity;
+                if (contextual && affinity == null) {
+                    affinity = ContextGraphAffinityModel.build(graph, this::isCancelled);
+                    LOG.info("{}", affinity.diagnostics().summary());
+                }
+                if (isCancelled()) return null;
+                if (contextual && cachedAffinity != null) LOG.info("Context Graph contextual affinity cache hit");
+                long affinityDone = System.nanoTime();
+                ContextGraphCommunitySpatialLayout.Result packed;
+                if (cachedSignedLayout != null) {
+                    packed = cachedSignedLayout;
+                    LOG.info("Context Graph signed geometry cache hit: {} (distance={}, angle={}); new hierarchy",
+                        packing.placement(), packing.classicDistanceScale(), packing.classicAngularScale());
+                } else {
+                    packed = contextual
+                        ? ContextGraphCommunitySpatialLayout.computeContextual(scaffold, affinity, packing, this::isCancelled)
+                        : ContextGraphCommunitySpatialLayout.compute(graph, projection, hierarchy, packing, scaffold);
+                }
+                if (isCancelled()) return null;
+                long layoutDone = System.nanoTime();
+                LOG.info("Context Graph {}: hierarchy {} ({} ms), structural scaffold {} ({} ms), affinity {} ({} ms), layout + diagnostics {} ({} ms)",
+                    packing.placement(), cachedHierarchy == null ? "computed" : "reused",
+                    (hierarchyDone - start) / 1_000_000.0,
+                    !signed ? "not applicable" : cachedScaffold == null ? "computed" : "reused",
+                    (scaffoldDone - hierarchyDone) / 1_000_000.0,
+                    !contextual ? "not applicable" : cachedAffinity == null ? "computed" : "reused",
+                    (affinityDone - scaffoldDone) / 1_000_000.0,
+                    cachedSignedLayout == null ? "computed" : "reused",
+                    (layoutDone - affinityDone) / 1_000_000.0);
                 return new ContextGraphCommunityLayoutResult(hierarchy, packed.layout(),
-                    packed.diagnostics());
+                    packed.diagnostics(), scaffold, affinity, packed.contextualPlacement());
             }
         };
         communityTask = task;
@@ -1419,19 +1592,30 @@ public final class ContextGraphController {
             ContextGraphCommunityLayoutResult result = task.getValue();
             if (result == null) return;
             hierarchyCache.put(params, result.hierarchy());
-            layoutCache.computeIfAbsent(params, ignored -> new LinkedHashMap<>())
-                .put(packing, result);
-            // Bound cached configurations only; never limit the graph size.
-            Map<ContextGraphHyperbolicPackingParams, ContextGraphCommunityLayoutResult> cachedLayouts =
-                layoutCache.get(params);
-            if (cachedLayouts.size() > 4)
-                cachedLayouts.remove(cachedLayouts.keySet().iterator().next());
+            if (result.classicScaffold() != null) classicScaffold = result.classicScaffold();
+            if (result.affinity() != null) contextualAffinity = result.affinity();
+            // Cache only successful, current-generation results. Signed geometry
+            // can be reused across detector/typed-analysis changes; other layouts
+            // still depend on their particular hierarchy.
+            if (signed) {
+                signedLayoutCache.put(packing, cachedSignedLayout != null ? cachedSignedLayout
+                    : new ContextGraphCommunitySpatialLayout.Result(result.layout(),
+                        result.diagnostics(), result.contextualPlacement()));
+                if (signedLayoutCache.size() > MAX_SIGNED_LAYOUT_VARIANTS)
+                    signedLayoutCache.remove(signedLayoutCache.keySet().iterator().next());
+            } else {
+                Map<ContextGraphHyperbolicPackingParams, ContextGraphCommunityLayoutResult> cachedLayouts =
+                    layoutCache.computeIfAbsent(params, ignored -> new LinkedHashMap<>());
+                cachedLayouts.put(packing, result);
+                if (cachedLayouts.size() > 4)
+                    cachedLayouts.remove(cachedLayouts.keySet().iterator().next());
+            }
             if (hierarchyCache.size() > 6) {
                 ContextGraphCommunityParams eldest = hierarchyCache.keySet().iterator().next();
                 hierarchyCache.remove(eldest);
                 layoutCache.remove(eldest);
             }
-            applyCommunityAnalysis(graph, generation, result);
+            applyCommunityAnalysis(graph, generation, result, packing);
         });
         task.setOnFailed(event -> {
             if (generation != backboneGeneration || graph != currentGraph) return;
@@ -1441,10 +1625,13 @@ public final class ContextGraphController {
             fireOnRoot(new GraphEvent(GraphEvent.GRAPH_COMMUNITY_HIERARCHY_CHANGED));
             report(communityStatus);
             notifyExplorationState();
-            if (projectionMode.isHyperbolic() && hyperbolicCoordinates.isEmpty()) {
+            if (projectionMode.isHyperbolic() && !backboneReady) {
                 projectionMode = ContextGraphProjectionMode.EUCLIDEAN;
                 applyDefaultEdgeModeForProjection(projectionMode);
                 fireOnRoot(new GraphEvent(GraphEvent.GRAPH_PROJECTION_FAILED, projectionMode));
+            } else if (projectionMode.isHyperbolic()) {
+                // A failed experiment must not strand the last valid geometry mid-update.
+                scheduleProjectionReposition();
             }
         });
         Thread worker = new Thread(task, "context-graph-community-layout");
@@ -1453,13 +1640,25 @@ public final class ContextGraphController {
     }
 
     private void applyCommunityAnalysis(GraphDirectedCollection graph, long generation,
-                                        ContextGraphCommunityLayoutResult result) {
+                                        ContextGraphCommunityLayoutResult result,
+                                        ContextGraphHyperbolicPackingParams packing) {
         if (generation != backboneGeneration || graph != currentGraph) return;
         ContextGraphHyperbolicLayout.LayoutResult layout = result.layout();
+        // Reset coordinate-based focus only after a successful geometry change.
+        // Keep entity selection, semantic resolution and relationship visibility.
+        if (appliedPacking != null && (!appliedPacking.equals(packing)
+                || (appliedContextual != null && appliedContextual != result.contextualPlacement()))) {
+            hyperbolicFocus = new double[]{0.0, 0.0, 0.0};
+            contextFocusHistory.clear();
+        }
+        appliedPacking = packing;
         if (spatialDiagnostics != null && result.diagnostics() != spatialDiagnostics)
             spatialComparison = result.diagnostics().comparison(spatialDiagnostics);
         else spatialComparison = "";
         spatialDiagnostics = result.diagnostics();
+        LOG.info("Context Graph layout applied: {} (Classic distance={}, angle={})\n{}",
+            packing.placement(), packing.classicDistanceScale(), packing.classicAngularScale(),
+            spatialDiagnostics.summary() + spatialComparison);
         if (communityHierarchy != null && communityHierarchy != result.hierarchy())
             partitionComparison = ContextGraphCommunityPartitionComparison.compare(
                 communityHierarchy, result.hierarchy());
@@ -1477,10 +1676,17 @@ public final class ContextGraphController {
         if (communityColorDiagnostic) scheduleCommunityMaterialRefresh();
         communityStatus = "Ready";
         hyperbolicCoordinates = layout.positions();
+        appliedContextual = result.contextualPlacement();
+        if (appliedContextual != null) {
+            LOG.info("{}", appliedContextual.summary());
+            if (projectionMode.isHyperbolic()) report(appliedContextual.coverage());
+        }
         backboneEdges = layout.backboneEdges();
         backboneReady = true;
         backboneFailed = false;
         refreshFocusedCrossLinks();
+        // Immediately conceal unsupported nodes and any previously visible edges.
+        refreshSourceNodeVisibility();
         applyEdgeVisibilityOnly();
         notifyExplorationState();
         fireOnRoot(new GraphEvent(GraphEvent.GRAPH_COMMUNITY_HIERARCHY_CHANGED));
@@ -1502,8 +1708,13 @@ public final class ContextGraphController {
     public String getSelectedNodeId() { return selectedNodeId; }
     public GraphEdge getSelectedEdge() { return selectedEdge; }
     public GraphNode getSelectedNode() { return topology.node(selectedNodeId); }
-    public ContextGraphNode3D getSelectedNodeView() { return nodeViews.get(selectedNodeId); }
-    public ContextGraphEdge3D getSelectedEdgeView() { return edgeViews.get(selectedEdge); }
+    public ContextGraphNode3D getSelectedNodeView() {
+        return selectedNodeId == null || !hasCurrentPosition(selectedNodeId) ? null : nodeViews.get(selectedNodeId);
+    }
+    public ContextGraphEdge3D getSelectedEdgeView() {
+        return selectedEdge == null || !hasCurrentPosition(selectedEdge.getStartID())
+            || !hasCurrentPosition(selectedEdge.getEndID()) ? null : edgeViews.get(selectedEdge);
+    }
     public boolean isNeighborhoodHighlightEnabled() { return neighborhoodHighlightEnabled; }
     public boolean isDimOutsideNeighborhood() { return dimOutsideNeighborhood; }
 
@@ -1587,7 +1798,8 @@ public final class ContextGraphController {
     private boolean nodeAllowed(GraphNode node) {
         // Original-node visibility is independent of how edges are presented.
         // FactorLabel and explicit neighborhood isolation remain authoritative.
-        return ContextGraphCommunityDisclosurePolicy.originalVisible(
+        return hasCurrentPosition(node.getEntityID())
+            && ContextGraphCommunityDisclosurePolicy.originalVisible(
             nodeLabelVisible(node), isolateSelection, neighborhood.isEmpty(),
             neighborhood.containsNode(node.getEntityID()));
     }
@@ -1602,7 +1814,8 @@ public final class ContextGraphController {
     }
 
     private boolean edgeAllowed(GraphEdge edge) {
-        return edgeLabelVisible(edge)
+        return hasCurrentPosition(edge.getStartID()) && hasCurrentPosition(edge.getEndID())
+            && edgeLabelVisible(edge)
             && !hiddenRelationshipTypes.contains(relationshipType(edge))
             && edgeShownByStructure(edge)
             && (!isolateSelection || neighborhood.isEmpty() || neighborhood.containsEdge(edge));
@@ -1631,7 +1844,7 @@ public final class ContextGraphController {
                 displayMaterial(NEIGHBOR_EDGE_COLOR, styleParams.edgeOpacity),
                 dimOutsideNeighborhood ? displayMaterial(DIM_EDGE_COLOR, styleParams.edgeOpacity) : null);
         }
-        view.setVisible(edgeAllowed(model));
+        view.setVisible(view.hasValidEndpoints() && edgeAllowed(model));
     }
 
     private void applyExplorationState() {
@@ -1658,6 +1871,8 @@ public final class ContextGraphController {
         if (selectedNodeId != null) {
             ContextGraphNode3D view = nodeViews.get(selectedNodeId);
             if (view != null) view.select();
+            String placementStatus = getContextualEntityStatus(selectedNodeId);
+            if (!placementStatus.isEmpty()) report(placementStatus);
         }
         refreshNeighborhood();
     }
@@ -1746,8 +1961,10 @@ public final class ContextGraphController {
 
     private double[] scaledPosition(GraphNode node) {
         if (projectionMode.isHyperbolic()) {
+            if (isContextuallyUnresolved(node.getEntityID())) return null;
             double[] projected = projectedDisplayPositions.get(node.getEntityID());
             if (projected != null) return projected;
+            if (appliedContextual != null || displayedContextual) return null;
         }
         double[] p = sourcePosition(node);
         return new double[]{p[0]*coordinateScale, p[1]*coordinateScale, p[2]*coordinateScale};
@@ -1764,18 +1981,14 @@ public final class ContextGraphController {
             fireOnRoot(new GraphEvent(GraphEvent.GRAPH_PROJECTION_FAILED, projectionMode));
             return;
         }
-        final long generation = ++projectionGeneration;
-        if (projectionUpdateTimer != null) {
-            projectionUpdateTimer.stop();
-            projectionUpdateTimer = null;
-        }
+        invalidateProjectionUpdate();
         if (!requested.isHyperbolic()) {
             projectionMode = requested;
             applyDefaultEdgeModeForProjection(requested);
             scheduleProjectionReposition();
             return;
         }
-        if (backboneReady && !hyperbolicCoordinates.isEmpty()) {
+        if (backboneReady) {
             hyperbolicFocus = new double[]{0.0, 0.0, 0.0};
             projectionMode = requested;
             applyDefaultEdgeModeForProjection(requested);
@@ -1798,7 +2011,10 @@ public final class ContextGraphController {
             double[] b = hyperbolicCoordinates.get(selectedEdge.getEndID());
             if (a != null && b != null) point = ContextGraphHyperbolicMath.midpoint(a, b);
         }
-        if (point == null) return false;
+        if (point == null) {
+            if (isContextuallyUnresolved(selectedNodeId)) report(getContextualEntityStatus(selectedNodeId));
+            return false;
+        }
         setHyperbolicFocus(point);
         return true;
     }
@@ -1842,28 +2058,38 @@ public final class ContextGraphController {
     /** Calculate transformed coordinates off FX, then move existing meshes in bounded pulses. */
     private void scheduleProjectionReposition() {
         if (currentGraph == null) return;
-        final long generation = ++projectionGeneration;
-        if (projectionUpdateTimer != null) {
-            projectionUpdateTimer.stop();
-            projectionUpdateTimer = null;
-        }
+        final long generation = invalidateProjectionUpdate();
+        final long repositionStart = System.nanoTime();
         final GraphDirectedCollection graph = currentGraph;
         final ContextGraphProjectionMode mode = projectionMode;
         final Map<String, double[]> embedded = hyperbolicCoordinates;
         final double[] focus = hyperbolicFocus.clone();
         final Map<String, double[]> ordinary = new HashMap<>(layoutPositions);
         final double scale = coordinateScale;
-        Task<Map<String, double[]>> task = new Task<>() {
-            @Override protected Map<String, double[]> call() {
+        final boolean signed = mode.isHyperbolic() && usesAppliedSignedGeometry();
+        final boolean contextual = mode.isHyperbolic() && appliedContextual != null;
+        final String placementLabel = appliedPacking == null ? "" : appliedPacking.placement().toString();
+        final double exponent = signed ? radialDistribution : ContextGraphRadialDisplay.IDENTITY;
+        final int modelClamps = spatialDiagnostics == null ? -1 : spatialDiagnostics.radialClampCount();
+        Task<ProjectionDisplayResult> task = new Task<>() {
+            @Override protected ProjectionDisplayResult call() {
                 Map<String, double[]> result = new HashMap<>();
+                int[] centeredBins = new int[5];
+                int[] displayBins = new int[5];
                 for (GraphNode node : graph.getNodes()) {
+                    if (isCancelled()) return null;
                     double[] p;
                     if (mode.isHyperbolic()) {
                         double[] original = embedded.get(node.getEntityID());
                         if (original == null) continue;
-                        double[] centered = ContextGraphHyperbolicMath.recenter(original, focus);
+                        double[] centered = ContextGraphRadialDisplay.recenter(original, focus, exponent);
+                        double[] displayed = ContextGraphRadialDisplay.warp(centered, exponent);
+                        if (signed) {
+                            centeredBins[ContextGraphRadialDisplay.radialBin(ContextGraphRadialDisplay.norm(centered))]++;
+                            displayBins[ContextGraphRadialDisplay.radialBin(ContextGraphRadialDisplay.norm(displayed))]++;
+                        }
                         double radius = HYPERBOLIC_DISPLAY_RADIUS * scale;
-                        p = new double[]{centered[0] * radius, centered[1] * radius, centered[2] * radius};
+                        p = new double[]{displayed[0] * radius, displayed[1] * radius, displayed[2] * radius};
                     } else {
                         double[] original = ordinary.get(node.getEntityID());
                         if (original == null) {
@@ -1875,12 +2101,19 @@ public final class ContextGraphController {
                     }
                     result.put(node.getEntityID(), p);
                 }
-                return result;
+                return new ProjectionDisplayResult(result, centeredBins, displayBins);
             }
         };
+        projectionTask = task;
         task.setOnSucceeded(e -> {
-            if (generation != projectionGeneration || graph != currentGraph) return;
-            projectedDisplayPositions = task.getValue();
+            if (generation != projectionGeneration || graph != currentGraph || task.isCancelled()) return;
+            projectionTask = null;
+            ProjectionDisplayResult result = task.getValue();
+            if (result == null) return;
+            projectedDisplayPositions = result.positions();
+            displayedContextual = contextual;
+            displayedRadialDistribution = exponent;
+            long coordinatesReady = System.nanoTime();
             List<GraphNode> nodes = new ArrayList<>(graph.getNodes());
             List<GraphEdge> edges = new ArrayList<>(graph.getEdges());
             projectionUpdateTimer = new AnimationTimer() {
@@ -1897,8 +2130,10 @@ public final class ContextGraphController {
                         GraphNode model = nodes.get(nodeIndex);
                         ContextGraphNode3D view = nodeViews.get(model.getEntityID());
                         double[] p = projectedDisplayPositions.get(model.getEntityID());
-                        if (view == null || p == null) continue;
+                        if (view == null) continue;
+                        if (p == null) { view.setVisible(false); continue; }
                         view.setTranslateX(p[0]); view.setTranslateY(p[1]); view.setTranslateZ(p[2]);
+                        view.setVisible(nodeAllowed(model));
                     }
                     int edgeLimit = Math.min(edges.size(), edgeIndex + 1000);
                     for (; edgeIndex < edgeLimit; edgeIndex++) {
@@ -1907,15 +2142,24 @@ public final class ContextGraphController {
                         if (view == null) continue;
                         double[] a = projectedDisplayPositions.get(model.getStartID());
                         double[] b = projectedDisplayPositions.get(model.getEndID());
-                        if (a == null || b == null) continue;
+                        if (a == null || b == null) { view.setVisible(false); continue; }
                         view.setEndpoints(new Point3D(a[0], a[1], a[2]),
                             new Point3D(b[0], b[1], b[2]));
-                        view.setVisible(edgeAllowed(model));
+                        view.setVisible(view.hasValidEndpoints() && edgeAllowed(model));
                     }
                     if (nodeIndex == nodes.size() && edgeIndex == edges.size()) {
                         stop();
                         if (projectionUpdateTimer == this) projectionUpdateTimer = null;
                         updateAggregateEndpoints();
+                        if (signed) LOG.info(
+                            "Context Graph {} display: radial distribution={}, centered/display radii "
+                                + "[0,.25), [.25,.50), [.50,.75), [.75,.90), [.90,1): {} -> {}; model clamps={}",
+                            placementLabel, exponent, java.util.Arrays.toString(result.centeredBins()),
+                            java.util.Arrays.toString(result.displayBins()), modelClamps);
+                        if (mode.isHyperbolic()) LOG.debug(
+                            "Context Graph reposition: coordinate preparation + dispatch {} ms, FX batches {} ms",
+                            (coordinatesReady - repositionStart) / 1_000_000.0,
+                            (System.nanoTime() - coordinatesReady) / 1_000_000.0);
                         fireOnRoot(new GraphEvent(GraphEvent.GRAPH_PROJECTION_APPLIED, projectionMode));
                     }
                 }
@@ -1923,7 +2167,10 @@ public final class ContextGraphController {
             projectionUpdateTimer.start();
         });
         task.setOnFailed(e -> {
-            if (generation == projectionGeneration) report("Projection update failed: " + task.getException());
+            if (generation == projectionGeneration) {
+                projectionTask = null;
+                report("Projection update failed: " + task.getException());
+            }
         });
         Thread worker = new Thread(task, "context-graph-projection-update");
         worker.setDaemon(true);
@@ -1936,6 +2183,7 @@ public final class ContextGraphController {
             ContextGraphNode3D sphere = nodeViews.get(node.getEntityID());
             if (sphere == null) continue;
             double[] p = scaledPosition(node);
+            if (p == null) { sphere.setVisible(false); continue; }
             sphere.setTranslateX(p[0]);
             sphere.setTranslateY(p[1]);
             sphere.setTranslateZ(p[2]);
@@ -1950,9 +2198,10 @@ public final class ContextGraphController {
             GraphNode b = topology.node(edge.getEndID());
             if (a == null || b == null) continue;
             double[] ap=scaledPosition(a), bp=scaledPosition(b);
+            if (ap == null || bp == null) { entry.getValue().setVisible(false); continue; }
             entry.getValue().setEndpoints(new Point3D(ap[0],ap[1],ap[2]),
                 new Point3D(bp[0],bp[1],bp[2]));
-            entry.getValue().setVisible(edgeAllowed(edge));
+            entry.getValue().setVisible(entry.getValue().hasValidEndpoints() && edgeAllowed(edge));
         }
         updateAggregateEndpoints();
     }
@@ -1971,7 +2220,7 @@ public final class ContextGraphController {
             double[] bp = scaledPosition(b);
             ContextGraphEdge3D edgeView = new ContextGraphEdge3D(
                 (float) Math.max(0.001, styleParams.edgeWidth), 6, 1);
-            edgeView.setEndpoints(new Point3D(ap[0], ap[1], ap[2]),
+            if (ap != null && bp != null) edgeView.setEndpoints(new Point3D(ap[0], ap[1], ap[2]),
                 new Point3D(bp[0], bp[1], bp[2]));
             edgeViews.put(edge, edgeView);
             registerEdge(edge, edgeView);
@@ -1979,7 +2228,8 @@ public final class ContextGraphController {
             if (selectedEdge == edge) edgeView.select();
             edgeLayer.getChildren().add(edgeView);
         }
-        System.out.printf("[CG-TIMING] edge construction + attachment %.3f ms edges=%d%n", (System.nanoTime()-startTime)/1e6, edgeLayer.getChildren().size());
+        if(CG_TIMING)
+            System.out.printf("[CG-TIMING] edge construction + attachment %.3f ms edges=%d%n", (System.nanoTime()-startTime)/1e6, edgeLayer.getChildren().size());
         applyEdgeMaterials(styleParams);
         applyExplorationState();
         System.out.print("ContextGraph refreshEdges: ");
@@ -2083,7 +2333,8 @@ public final class ContextGraphController {
         } else {
             graphLayer.getChildren().remove(nodeLayer);
         }
-        System.out.printf("[CG-TIMING] nodes %s layer switch %.3f ms objects=%d%n",
+        if(CG_TIMING)
+            System.out.printf("[CG-TIMING] nodes %s layer switch %.3f ms objects=%d%n",
             displayed ? "attached" : "detached", (System.nanoTime()-start)/1e6, nodeLayer.getChildren().size());
     }
 
@@ -2097,7 +2348,8 @@ public final class ContextGraphController {
             graphLayer.getChildren().remove(edgeLayer);
         }
         updateAggregateLayerVisibility();
-        System.out.printf("[CG-TIMING] edges %s layer switch %.3f ms objects=%d%n",
+        if(CG_TIMING)
+            System.out.printf("[CG-TIMING] edges %s layer switch %.3f ms objects=%d%n",
             displayed ? "attached" : "detached", (System.nanoTime()-start)/1e6, edgeLayer.getChildren().size());
     }
 
@@ -2214,6 +2466,12 @@ public final class ContextGraphController {
         ++backboneGeneration;
         hierarchyCache.clear();
         layoutCache.clear();
+        signedLayoutCache.clear();
+        classicScaffold = null;
+        contextualAffinity = null;
+        appliedContextual = null;
+        displayedContextual = false;
+        appliedPacking = null;
         spatialDiagnostics = null;
         spatialComparison = "";
         partitionComparison = "";
@@ -2224,11 +2482,7 @@ public final class ContextGraphController {
         contextFocusHistory.clear();
         contextEdgeModeHistory.clear();
         communityStatus = "Computing semantic hierarchy and spatial layout...";
-        ++projectionGeneration;
-        if (projectionUpdateTimer != null) {
-            projectionUpdateTimer.stop();
-            projectionUpdateTimer = null;
-        }
+        invalidateProjectionUpdate();
         projectionMode = ContextGraphProjectionMode.EUCLIDEAN;
         hyperbolicCoordinates = Map.of();
         backboneEdges = Set.of();
@@ -2236,6 +2490,7 @@ public final class ContextGraphController {
         backboneFailed = false;
         focusedCrossLinks = Set.of();
         projectedDisplayPositions = Map.of();
+        displayedRadialDistribution = ContextGraphRadialDisplay.IDENTITY;
         hyperbolicFocus = new double[]{0.0, 0.0, 0.0};
         currentGraph = graph;
         topology = new ContextGraphNeighborhoodIndex(graph);
@@ -2261,7 +2516,7 @@ public final class ContextGraphController {
         }
         analysisSpecification = null;
         ++renderGeneration;
-        ++projectionGeneration;
+        invalidateProjectionUpdate();
         ++backboneGeneration;
         ++communityMaterialGeneration;
         if (communityMaterialTimer != null) {
@@ -2275,6 +2530,12 @@ public final class ContextGraphController {
         invalidateAggregation();
         hierarchyCache.clear();
         layoutCache.clear();
+        signedLayoutCache.clear();
+        classicScaffold = null;
+        contextualAffinity = null;
+        appliedContextual = null;
+        displayedContextual = false;
+        appliedPacking = null;
         spatialDiagnostics = null;
         spatialComparison = "";
         partitionComparison = "";
@@ -2286,16 +2547,14 @@ public final class ContextGraphController {
         contextFocusHistory.clear();
         contextEdgeModeHistory.clear();
         packingParams = ContextGraphHyperbolicPackingParams.defaults();
+        radialDistribution = ContextGraphRadialDisplay.IDENTITY;
+        displayedRadialDistribution = ContextGraphRadialDisplay.IDENTITY;
         communityParams = ContextGraphCommunityParams.defaults();
         communityStatus = "No graph loaded";
         ++layoutGeneration;
         if (edgeAttachmentTimer != null) {
             edgeAttachmentTimer.stop();
             edgeAttachmentTimer = null;
-        }
-        if (projectionUpdateTimer != null) {
-            projectionUpdateTimer.stop();
-            projectionUpdateTimer = null;
         }
         nodeLayer.getChildren().clear();
         edgeLayer.getChildren().clear();
@@ -2410,12 +2669,15 @@ public final class ContextGraphController {
                         if (generation != renderGeneration) return;
                         nodeViews.put(node.getEntityID(), sphere);
                         double[] latest = scaledPosition(node);
-                        sphere.setTranslateX(latest[0]);
-                        sphere.setTranslateY(latest[1]);
-                        sphere.setTranslateZ(latest[2]);
+                        if (latest != null) {
+                            sphere.setTranslateX(latest[0]);
+                            sphere.setTranslateY(latest[1]);
+                            sphere.setTranslateZ(latest[2]);
+                        }
                         registerNode(node, sphere);
                         sphere.setPhongMaterial(displayMaterial(nodeColor(node, styleParams), styleParams.nodeOpacity));
                         applyNodeExploration(node, sphere);
+                        if (latest == null) sphere.setVisible(false);
                         if (java.util.Objects.equals(selectedNodeId, node.getEntityID())) sphere.select();
                         nodeLayer.getChildren().add(sphere);
                     });
@@ -2435,7 +2697,8 @@ public final class ContextGraphController {
                     preparedEdges.add(view);
                     preparedEdgeKeys.add(edge);
                 }
-                System.out.printf("[CG-TIMING] background geometry preparation %.3f ms; edge phase %.3f ms%n",
+                if(CG_TIMING)
+                    System.out.printf("[CG-TIMING] background geometry preparation %.3f ms; edge phase %.3f ms%n",
                     (System.nanoTime() - prepareStart) / 1e6,
                     (System.nanoTime() - edgeStart) / 1e6);
                 Platform.runLater(() -> {
@@ -2458,7 +2721,8 @@ public final class ContextGraphController {
                                 double gapMs = (now - previousPulse) / 1e6;
                                 maxPulseGapMs = Math.max(maxPulseGapMs, gapMs);
                                 if (gapMs >= 250.0) {
-                                    System.out.printf("[CG-TIMING] progressive FX pulse gap %.3f ms edges=%d/%d%n",
+                                    if(CG_TIMING)
+                                        System.out.printf("[CG-TIMING] progressive FX pulse gap %.3f ms edges=%d/%d%n",
                                         gapMs, nextIndex, preparedEdges.size());
                                 }
                             }
@@ -2484,8 +2748,9 @@ public final class ContextGraphController {
                                     if (start != null && graphEnd != null) {
                                         double[] ap = scaledPosition(start);
                                         double[] bp = scaledPosition(graphEnd);
-                                        view.setEndpoints(new Point3D(ap[0], ap[1], ap[2]),
+                                        if (ap != null && bp != null) view.setEndpoints(new Point3D(ap[0], ap[1], ap[2]),
                                             new Point3D(bp[0], bp[1], bp[2]));
+                                        else view.setEndpoints(Point3D.ZERO, Point3D.ZERO);
                                     }
                                     edgeViews.put(model, view);
                                     registerEdge(model, view);
@@ -2500,13 +2765,15 @@ public final class ContextGraphController {
                             if (nextIndex == preparedEdges.size()) {
                                 stop();
                                 if (edgeAttachmentTimer == this) edgeAttachmentTimer = null;
-                                System.out.printf("[CG-TIMING] progressive edges complete %.3f ms batches=%d batchSize=%d maxAttach=%.3f ms maxPulseGap=%.3f ms nodes=%d edges=%d%n",
+                                if(CG_TIMING) {
+                                    System.out.printf("[CG-TIMING] progressive edges complete %.3f ms batches=%d batchSize=%d maxAttach=%.3f ms maxPulseGap=%.3f ms nodes=%d edges=%d%n",
                                     (System.nanoTime() - progressiveStart) / 1e6,
                                     batchCount, edgeBatchSize, maxAttachMs, maxPulseGapMs,
                                     nodeLayer.getChildren().size(), edgeLayer.getChildren().size());
-                                System.out.printf("[CG-TIMING] all FX attachments completed %.3f ms nodes=%d edges=%d%n",
-                                    (System.nanoTime() - started) / 1e6,
-                                    nodeLayer.getChildren().size(), edgeLayer.getChildren().size());
+                                    System.out.printf("[CG-TIMING] all FX attachments completed %.3f ms nodes=%d edges=%d%n",
+                                        (System.nanoTime() - started) / 1e6,
+                                        nodeLayer.getChildren().size(), edgeLayer.getChildren().size());
+                                }
                                 report("Rendered 3D graph: nodes=" + nodeViews.size()
                                     + ", edges=" + edgeViews.size());
                             }

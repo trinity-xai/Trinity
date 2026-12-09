@@ -17,7 +17,8 @@ import javafx.scene.shape.TriangleMesh;
 /**
  * Lightweight grid for a Poincare disk embedded in the XZ plane (Y=0) through
  * the center of a 3D Poincare ball. All circles are hyperbolic equidistance
- * contours, while radial spokes are hyperbolic geodesics.
+ * contours of the underlying centered model, while radial spokes follow their directions.
+ * An optional display power mapping moves ring centerlines consistently with graph nodes.
  *
  * Each category of major/minor lines is batched into one TriangleMesh:
  * no Sphere or Cylinder is created per ring/segment/spoke.
@@ -26,6 +27,7 @@ import javafx.scene.shape.TriangleMesh;
  */
 public final class PoincareGrid3D extends Group {
     private final DoubleProperty ballRadius = new SimpleDoubleProperty(this, "ballRadius", 100.0);
+    private double radialDistribution = ContextGraphRadialDisplay.IDENTITY;
     private final DoubleProperty ringStep = new SimpleDoubleProperty(this, "ringStep", 0.5);
     private final IntegerProperty ringCount = new SimpleIntegerProperty(this, "ringCount", 12);
     private final IntegerProperty spokeCount = new SimpleIntegerProperty(this, "spokeCount", 12);
@@ -93,6 +95,7 @@ public final class PoincareGrid3D extends Group {
         MeshBuilder major = new MeshBuilder();
         double finalRadius = rings == 0 ? radius * 0.98
                 : Math.min(radius * 0.995, PoincareGridMath.ringRadius(radius, rings * step));
+        finalRadius = displayedRadius(finalRadius, radius);
 
         for (int ring = 1; ring <= rings; ring++) {
             double r = PoincareGridMath.ringRadius(radius, ring * step);
@@ -100,7 +103,11 @@ public final class PoincareGrid3D extends Group {
             boolean isMajor = ring % every == 0;
             MeshBuilder target = isMajor ? major : minor;
             double t = isMajor ? width * 1.7 : width;
-            target.addRing(r, t, segments, isMajor ? -radius * 0.0006 : 0.0);
+            r = displayedRadius(r, radius);
+            // Keep extreme warped contours inside the reference disk without shifting centerlines.
+            if (radialDistribution != ContextGraphRadialDisplay.IDENTITY)
+                t = Math.min(t, 2.0 * Math.min(r, radius - r));
+            if (t > 0.0) target.addRing(r, t, segments, isMajor ? -radius * 0.0006 : 0.0);
         }
 
         for (int spoke = 0; spoke < spokes; spoke++) {
@@ -116,6 +123,18 @@ public final class PoincareGrid3D extends Group {
 
         minorView.setMesh(minor.finish());
         majorView.setMesh(major.finish());
+    }
+
+    private double displayedRadius(double modelRadius, double radius) {
+        return radialDistribution == ContextGraphRadialDisplay.IDENTITY ? modelRadius
+            : radius * ContextGraphRadialDisplay.radius(modelRadius / radius, radialDistribution);
+    }
+
+    public void setRadialDistribution(double exponent) {
+        ContextGraphRadialDisplay.validateExponent(exponent);
+        if (radialDistribution == exponent) return;
+        radialDistribution = exponent;
+        rebuild();
     }
 
     private static final class MeshBuilder {

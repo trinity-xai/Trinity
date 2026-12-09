@@ -2,7 +2,7 @@
 
 **Developer design reference | Source-grounded extraction pipeline**
 
-This reference describes the implemented extraction architecture with typed Jackson response handling. It documents the current phase ordering, data contracts, validation and graph construction behavior. Proposed late identity reconciliation and post-enrichment semantic review are not part of the implementation described here.
+This reference describes the implemented extraction architecture with typed Jackson response handling. It documents the current phase ordering, data contracts, validation and graph construction behavior. Milestone 3.0 was user-runtime-verified for local-only and local-plus-late configurations; 3A candidate planning, request/response processing, flags and rejection handling executed successfully. Neither controlled example demonstrated an accepted merge or contextual distinction. M3C/M3D source delta prepared; integrated Java 25/JavaFX build, real Jackson serialization round-trip and user runtime verification remain pending. The previously proposed final post-enrichment semantic review (3B) is deferred; the existing optional pre-enrichment semantic review remains unchanged.
 
 ## 1. Architectural purpose
 
@@ -18,38 +18,35 @@ This is the single-document semantic extraction path. Source-document containmen
 
 ## 2. Current pipeline diagram
 
-The diagram assumes the full extraction configuration and multiple windows. Initial identity reconciliation and document linking execute only when `documentWideAnalysis` is enabled and more than one window exists. Semantic review and hierarchy enrichment have independent configuration flags.
+The following diagram shows the full M3.0/3A enabled path. Initial identity reconciliation and document linking each execute only when their own checkbox is enabled and more than one window exists. Semantic review, enrichment and late identity have independent switches; late identity is available on a single window. Local extraction is required for new source input; graph construction is required for all inputs.
 
 The phase sequence is shown below in editable Mermaid form:
 
 ```mermaid
 flowchart TD
-    S[Imported source revision and immutable run options] --> W[Prepare evidence-mapped source windows]
-    W --> L[1. Concurrent local extraction: one request per window]
-    L --> B[Ordered aggregation barrier and deterministic kind normalization]
-    B --> D{Document-wide analysis enabled and N > 1?}
-    D -->|Yes| I[2. Initial identity reconciliation: bounded catalog]
-    I --> K[3. Context-aware document linking: one request per window]
+    S[Source preparation] --> L[Concurrent local extraction]
+    L --> I{Initial identity enabled and multiple windows?}
+    I -->|Yes| IA[Initial identity]
+    I -->|No| D{Linking enabled and multiple windows?}
+    IA --> D
+    D -->|Yes| K[Document linking]
     D -->|No| R{Semantic review enabled?}
     K --> R
-    R -->|Yes| V[4. Semantic review: claim-ID batches and audit]
-    R -->|No| E{Hierarchy enrichment enabled?}
+    R -->|Yes| V[Semantic review]
+    R -->|No| E{Enrichment enabled?}
     V --> E
-    E -->|Yes| H[5. Hierarchy enrichment: one request per window]
-    E -->|No| F[6. Final deterministic normalization and graph construction]
-    H --> F
-    F --> C[Strict typed validation and initial spatial coordinates]
-    C --> P[7. Successful graph publication to Context Graph]
+    E -->|Yes| H[Hierarchy enrichment]
+    E -->|No| T{Late identity enabled?}
+    H --> T
+    T -->|Yes| A[Late identity reconciliation]
+    T -->|No| F[Final graph construction]
+    A --> F
+    F --> C[Typed validation and initial coordinates]
+    C --> P[Publish complete graph]
     V -. Retired assertion keys .-> H
-    classDef llm fill:#e6f0fc,stroke:#4c83b7,color:#132b40;
-    classDef review fill:#fff2d9,stroke:#ba8836,color:#132b40;
-    classDef output fill:#e8f4ec,stroke:#538569,color:#132b40;
-    class L,I,K,H llm;
-    class V review;
-    class F,C,P output;
 ```
 
-**Critical ordering fact:** Semantic review is performed before hierarchy enrichment. Final graph construction is already implemented and performed after enrichment. There is no second LLM identity pass or comprehensive post-enrichment LLM review in this baseline.
+**Critical ordering fact:** Semantic review is performed before hierarchy enrichment. Final graph construction is already implemented and performed after enrichment. M3A adds a second identity pass after the final deterministic kind/classification normalization and before materialization. No post-enrichment semantic relationship review is added.
 
 ## 3. Core data model and ownership
 
@@ -62,11 +59,13 @@ flowchart TD
 | `SourceSemanticIdentityResponse` | Typed response DTO with `aliases` collection. |
 | `SourceSemanticReviewResponse` | Typed response DTO with `actions` collection. |
 | `Mention`, `Claim`, `QuotePart` | Internal typed candidates carrying names, kinds, source window, optional passage, reported quotation, extraction stage, and review flags as applicable. |
+| `SourceSemanticLateIdentityResponse` | Typed pairwise `MERGE`, `DISTINGUISH` and `FLAG` proposals. |
+| `LateSemanticIdentityResolution` | Run-local occurrence-to-resolved-identity overlay; optional contextual discriminator and scope. |
 | `SupportedAlias` | An accepted, source-anchored explicit equivalence between two typed names. |
 | `Parsed` | Detached, immutable batch result: mentions, claims and validation/rejection counters. |
 | `GraphDirectedCollection` | Final schema-version-2 graph with nodes, edges, evidence records and run provenance. |
 
-The extraction coordinator owns the accumulating mention and claim lists. Local workers return detached results and do not mutate this shared aggregate. Later phases run sequentially and may consume the accumulated output of earlier requests. Mentions and claims are not yet graph nodes and edges; repeated records and provisional identities can coexist until final construction.
+The extraction coordinator owns the accumulating mention and claim lists. Local workers return detached results and do not mutate this shared aggregate. Later phases run sequentially and may consume accumulated output. Late identity freezes the retained inventory, collects validated proposals, then applies them deterministically before graph construction. Mentions and claims are not yet graph nodes and edges; repeated records and provisional identities can coexist until final construction.
 
 ### 3.1 Canonical relationship vocabulary
 
@@ -143,7 +142,7 @@ The first-window diagnostic mode is separate: it uses the first actual extractio
 
 **Output:** Source-verified alias mappings plus rejection statistics. This phase does not create new factual relationship predicates or replace the original local mention list wholesale.
 
-**Known coverage limitation:** Only the first bounded catalog entries are submitted in this request. Catalog entries beyond the request limit are not examined by the initial LLM alias pass; omitted names are counted in the extraction diagnostics. No later LLM alias pass currently considers all linking/enrichment identities. Cross-kind conflicts remain separate, and same-name/same-kind ambiguity can still collapse at final graph construction.
+**Known coverage limitation:** Only the first bounded catalog entries are submitted in this request. Catalog entries beyond the request limit are not examined by the initial LLM alias pass; omitted names are counted in the extraction diagnostics. M3A considers retained linking/enrichment identities in the late inventory. Bounded candidate retrieval cannot guarantee all aliases or homonyms are resolved. Cross-kind conflicts remain separate.
 
 ## 7. Phase 3 — Context-aware document linking
 
@@ -169,7 +168,7 @@ These are bounded heuristic retrieval rules, not embedding search, UMAP, vector-
 
 1. Visit every source window sequentially, even when local extraction produced no claims for that window. Later windows can receive context from earlier accepted linking results.
 2. Build a linking prompt from the primary source payload, relevant typed inventory, neighboring claims and supplemental context/locator contracts.
-3. Deserialize and validate the returned extraction DTO. Reuse known typed identities where appropriate and allow new source-supported relationship endpoints. Canonicalize verified aliases for accepted claims.
+3. Deserialize and validate the returned extraction DTO. Reuse known typed identities where appropriate and allow new source-supported relationship endpoints. Use verified aliases for context and typed-name comparison. With late identity enabled, retain original observed linking endpoint and mention names for the later pass; without it, retain the previous canonical substitution behavior.
 4. Reject self-relationships found after alias resolution in this phase. Append valid claims with `DOCUMENT_LINKING` stage metadata.
 5. Retain returned mentions that correspond to accepted linking endpoints; do not automatically add unrelated standalone linking mentions. Update the catalog and counters for new identities, relationship candidates and hierarchical candidates.
 6. Track initial catalog identities that never appeared in any linking request. This is a different diagnostic from names omitted by the initial identity pass.
@@ -230,13 +229,25 @@ One terminal action (`CORRECT` or `REMOVE`) may modify a claim version. Repeated
 
 **Output:** Enriched candidate mention/claim collections. Enrichment diagnostics report accepted candidate claims, skipped retired assertions, new identities, new identities without accepted enrichment relationships and additional syntax-retry attempts.
 
-**Current architectural limitation:** These newly added assertions do not receive a subsequent LLM semantic review. The initial LLM alias pass also predates these identities. They do receive the deterministic normalization and typed graph validation described next.
+These assertions do not receive subsequent LLM semantic relationship review; 3B is deferred. They participate in the enabled late identity pass and deterministic validation.
+
+### 9.1 Milestone 3A — Late identity reconciliation
+
+`LateSemanticIdentityReconciler` inventories every retained mention and both endpoints of every retained claim after final kind/classification normalization. An occurrence group is the normalized observed name, kind, source window, passage and reported quote. Exact literal source occurrences recovered at identical original passage offsets across phases/overlapping windows are represented once for candidate retrieval; evidence-bearing input records remain intact. Locatable contexts use a bounded actual source excerpt and marked literal name position. A nonunique/unlocatable name is not guessed.
+
+Same-name candidates use representative/adjacent comparisons. Cross-name candidates use indexed name tokens, acronyms and explicit source co-mentions, with bounded postings and ranked candidates. Requests contain up to 16 independent pairs and an estimated 30,000-character data target. Candidate omissions, missing contexts, and represented occurrences are counted. This is heuristic coverage, not exhaustive pairwise review.
+
+`knowledgeGraphLateIdentityPrompt.txt` and `SourceSemanticLateIdentityResponse` provide `MERGE`, `DISTINGUISH` and `FLAG`. Validate supplied pair/occurrence references, compatible kinds, exact supporting quotes covering the marked name, and explicit alias equivalence or distinctive source scopes. Reject conflicting assignments. Identical source occurrences and consistent source-anchored scope assignments can consolidate deterministically; distinct-scope decisions constrain merges. A new merge may not make previously distinct relationship endpoints self-related. Document-local alias merges are deferred if their typed buckets contain unresolved contextual ambiguity or unlocatable occurrences. This conservative policy may leave genuine aliases fragmented; source quotes do not independently prove the model's semantic interpretation.
+
+The builder consumes the occurrence-to-identity overlay directly. Contextual splits have deterministic scope discriminators (or source-occurrence signatures for provisional/conflicting scopes) and can share the same display name without collapsing. Unassigned occurrences of a supported split stay provisional rather than being attached to a guessed scope. `identityContextScope`, `identityContextDiscriminator`, `identityContextProvisional` and `identityContextReviewRecommended` describe applicable nodes; graph provenance retains decision audit and evidence references. Original endpoint evidence remains associated with the resolved nodes and edges. Unassignable initial alias evidence and unresolved self assertions remain in audit, without ghost nodes or fabricated self links. The graph schema and catalog are unchanged.
+
+Limitations: the existing extraction DTO has only names and one quote per assertion; two identical endpoints in the same reported context cannot always be distinguished. Prior review removals, exact retired-assertion suppression and earlier kind normalization cannot be undone by this late pass. Disabling semantic review is useful when measuring the contribution of identity resolution alone. No retries or later-phase concurrency are introduced.
 
 ## 10. Phase 6 — Existing final graph construction
 
 **Implementation:** `SourceSemanticExtractionEngine.extractRun()` final normalization; `SourceSemanticGraphBuilder.build()`; `GraphSemanticValidator.validate()`; `SemanticGraphInitialLayout.assign()`.
 
-**Input:** All retained mentions and claims after enrichment, accepted aliases, source snapshot, model ID and diagnostics.
+**Input:** All retained mentions and claims after enabled discovery/review phases, accepted initial aliases, optional late identity overlay, source snapshot, model ID and diagnostics.
 
 **Purpose:** Convert provisional records into a canonical directed graph that can be consumed by Trinity's Context Graph viewer. This operation already exists in the current pipeline and is deterministic Java processing, not an additional LLM request.
 
@@ -244,8 +255,8 @@ One terminal action (`CORRECT` or `REMOVE`) may modify a claim version. Repeated
 
 - Repeat `reconcileOtherKinds()` across all accumulated records and repeat classification-kind normalization. This can upgrade unambiguous `OTHER` references using newly available evidence. Explicit conflicting kinds are not silently merged.
 - Apply the source-verified alias mappings. Compute the typed name key from normalized name plus kind. Normalization uses Unicode NFKC, typographic quote normalization, whitespace consolidation, case folding and removal of matching outer quotes; internal qualifiers are retained.
-- Construct one node per document-local normalized typed identity. Generate a stable structural entity ID using document ID, kind and normalized name. Preserve observed spelling variants, mention evidence IDs and known source window IDs. Attach kind labels, source document metadata and review recommendations for conflicts and unresolved `OTHER` kinds.
-- Materialize relationship endpoints as real graph nodes even when they were not separately returned by the model. This is identity resolution based on typed keys, not context-sensitive entity disambiguation: same-name/same-kind entities can still be conflated across separate source contexts.
+- With late identity disabled, construct one node per document-local normalized typed identity. With it enabled, use the resolved contextual identity overlay; unchanged name/kind identities retain their structural IDs. Split identities add a scope or source-occurrence discriminator to the ID. Merged/split identities and affected edge IDs may change. Preserve observed spelling variants, mention evidence IDs and known source window IDs. Attach kind labels, source document metadata and review recommendations for conflicts and unresolved `OTHER` kinds.
+- Materialize relationship endpoints as real graph nodes even when they were not separately returned by the model. With late identity disabled this remains typed-key identity resolution. With it enabled, contextually distinguished endpoint occurrences remain separate; heuristic candidate omissions can still leave conflation unresolved.
 
 ### 10.2 Canonical assertion materialization
 
@@ -263,7 +274,7 @@ One terminal action (`CORRECT` or `REMOVE`) may modify a claim version. Repeated
 ### 10.4 Strict validation and initial coordinates
 
 - Run `GraphSemanticValidator` in `STRICT_TYPED` mode. Validate graph/evidence/identity references and supported predicate semantics. Contract errors fail construction. If the only error-severity issues are `HIERARCHY_CYCLE`, the builder records warnings rather than deleting independently evidenced assertions or failing solely on those cycles. This is not a guarantee that every graph is acyclic.
-- Run `SemanticGraphInitialLayout.assign()`: build undirected adjacency, find connected components, order components deterministically, and assign component grid centers and golden-angle-like radial placements, ordered by node degree and ID. These are initial view coordinates; no semantic assertion is created or modified by layout. Context Graph can apply its own Euclidean/hyperbolic layouts later. The current builder passes a non-cancelling supplier into the initial layout.
+- Run `SemanticGraphInitialLayout.assign()`: build undirected adjacency, find connected components, order components deterministically, and assign component grid centers and golden-angle-like radial placements, ordered by node degree and ID. These are initial view coordinates; no semantic assertion is created or modified by layout. Context Graph can apply its own Euclidean/hyperbolic layouts later. The engine passes its cancellation supplier to graph construction and initial layout; legacy standalone builder overloads retain their original non-cancelling behavior.
 - Append run parameters, source window manifest, rejection and fallback counters, review audit, batch summaries and actual request counts. Reject an empty relationship graph rather than report successful knowledge extraction with no canonical relationships.
 
 **Output:** A complete typed, validated graph. No LLM is involved in this phase. No automatic graph file is written by the extraction engine.
@@ -276,7 +287,7 @@ These mechanisms apply to the relevant model phases, rather than representing ad
 
 `HyperdrivePane` captures the selected model, reasoning effort and service timeout for the run. It constructs `ChatCompletionsInput`, adds the prompt as a text user message, disables streaming, and uses `RestAccessLayer.requestManagedChatCompletion()`. The semantic extraction path does not impose its own `max_tokens` or temperature override. The provider applies its defaults. Response handling uses the first choice's visible message content (with text fallback); it records finish reason, available usage counts, visible/reasoning character counts and elapsed time. A `length` finish reason causes `OutputTruncatedException`; nonempty finish reasons other than `stop`, missing choices and empty visible output also fail. Reasoning content is not the graph extraction payload.
 
-`Prompts` loads the external `services` prompt when available, otherwise the bundled resource under `src/main/resources/edu/jhuapl/trinity/prompts/`. Local uses the extraction prompt plus locator contract; linking/enrichment use their respective prompts plus locator and context contracts; review uses the review contract and prompt plus locator/context contracts; identity uses its identity prompt. The recovery prompt resource exists, but is not the normal local retry path in this baseline. Prompt overrides must remain synchronized with the DTO contracts.
+`Prompts` loads the external `services` prompt when available, otherwise the bundled resource under `src/main/resources/edu/jhuapl/trinity/prompts/`. Local uses the extraction prompt plus locator contract; linking/enrichment use their respective prompts plus locator and context contracts; review uses the review contract and prompt plus locator/context contracts; identity uses its identity prompt. Late identity uses its separate pairwise prompt and typed response without supplemental discovery contracts or syntax retry. The recovery prompt resource exists, but is not the normal local retry path in this baseline. Prompt overrides must remain synchronized with the DTO contracts.
 
 ### 11.2 Typed Jackson deserialization
 
@@ -322,7 +333,7 @@ The full extraction runs in a JavaFX `Task` on a background coordinator thread. 
 
 On successful task completion, `HyperdrivePane` stores the complete result as `lastExtractedKnowledgeGraph`, updates the extraction results pane, fires `GraphEvent.NEW_GRAPHDIRECTED_COLLECTION`, and fires `ApplicationEvent.OPEN_CONTEXT_GRAPH`. The existing viewer renders the collection; no intermediate candidate lists are published as a graph. Graph JSON export is a separate user action.
 
-A fatal failure or user cancellation terminates the run without publishing a new partial graph. Outstanding managed REST requests are cancelled/interruptible through the task/worker lifecycle. The implementation logs diagnostic counts, phase/batch identifiers, timings, exception category/location and controlled rejection reasons rather than deliberately logging raw source text, prompts, raw model responses, credentials or endpoints. It does not create diagnostic snapshot files or checkpoint/resume files. Audit reasons and reported quotations are graph data; they are not equivalent to sanitized logging.
+A fatal failure or user cancellation terminates the run without publishing a new partial graph. Outstanding managed REST requests are cancelled/interruptible through the task/worker lifecycle. The implementation logs diagnostic counts, phase/batch identifiers, timings, exception category/location and controlled rejection reasons rather than deliberately logging raw source text, prompts, raw model responses, credentials or endpoints. It does not create automatic diagnostic snapshots or checkpoint files. Explicit phase checkpoints are available through user-selected file save/load actions. Audit reasons and reported quotations are graph data; they are not equivalent to sanitized logging.
 
 Recovery behavior in the documented implementation:
 
@@ -332,7 +343,7 @@ Recovery behavior in the documented implementation:
 | Missing/invalid discovery passage but known window | Preserve window-only attribution. |
 | All records rejected in nonempty discovery response | Abort. |
 | Local JSON syntax/binding failure | Abort; no automatic retry. |
-| Identity, linking, or review fatal response failure | Abort; no automatic retry. |
+| Initial/late identity, linking, or review fatal response failure | Abort; no automatic retry. |
 | Enrichment `JsonParseException` | One additional request for that logical batch; abort if unsuccessful. |
 | Token-limit termination, transport failure or cancellation | No semantic syntax-retry recovery. |
 | Final graph validation failure | Abort, except the documented hierarchy-cycle-only handling. |
@@ -341,9 +352,9 @@ Recovery behavior in the documented implementation:
 
 For N windows, with document-wide analysis, review and enrichment enabled and N > 1, the current planned total is:
 
-`N local + 1 initial identity + N linking + R review + N enrichment = 3N + 1 + R`
+`N local + 1 initial identity + N linking + R review + N enrichment + A late identity = 3N + 1 + R + A`
 
-`R` is determined after local/linking extraction from the review partitioning algorithm. Initially it is estimated as N; after review planning, the actual R replaces that estimate. Additional enrichment JSON attempts are counted separately from successful logical batches. There are no LLM requests in window planning, final normalization, graph building or layout.
+`R` is determined after local/linking extraction; `A` is determined after enrichment and final kind normalization from actual late candidate batches. Initially each is estimated as N when enabled; actual counts replace the estimates independently. Disabled phases contribute zero, and the total is final only after all enabled dynamic planning is complete. Initial identity/linking contribute zero in single-window runs. Additional enrichment JSON attempts are counted separately from successful logical batches. There are no LLM requests in window planning, final normalization, graph building or layout.
 
 ### Interpreting extraction diagnostics
 
@@ -374,27 +385,28 @@ Paths are relative to `src/main/java/edu/jhuapl/trinity/` unless stated otherwis
 | `KnowledgeGraphExtractionConfig`, `SourceDocumentSnapshot`, `SourceDocumentIdentity` | `data/graph/construction/source/` — immutable inputs and structural ID helpers. |
 | `SemanticLocalBatchExecutor`, `BatchRequestManager` | `javafx/components/hyperdrive/` — existing local scheduling bridge and dispatcher. |
 | `SemanticExtractionProgress` | `data/graph/construction/source/` — synchronized phase/request state. |
-| `SemanticResponseJackson`, `SourceSemanticExtractionResponse`, `SourceSemanticIdentityResponse`, `SourceSemanticReviewResponse` | `data/messages/llm/` — dedicated typed LLM response binding and contracts. |
+| `SemanticResponseJackson`, `SourceSemanticExtractionResponse`, `SourceSemanticIdentityResponse`, `SourceSemanticReviewResponse`, `SourceSemanticLateIdentityResponse` | `data/messages/llm/` — dedicated typed LLM response binding and contracts. |
+| `LateSemanticIdentityReconciler`, `LateSemanticIdentityResolution` | `data/graph/construction/source/` — occurrence inventory, pair planning, validated decisions and identity overlay. |
 | `SourceSemanticGraphBuilder` | `data/graph/construction/source/SourceSemanticGraphBuilder.java` — `build()`, `nameKey()`, `normalizeName()`, `evidence()`. Canonical graph materialization. |
 | `GraphSemanticCatalog`, `GraphSemanticValidator`, `GraphEvidence` | `data/graph/semantics/` — finite ontology, typed validation and evidence. |
 | `GraphDirectedCollection`, `GraphNode`, `GraphEdge`, `GraphRelationship` | `data/graph/` — exported graph objects. |
 | `SemanticGraphInitialLayout` | `data/graph/construction/source/` — deterministic initial placement. |
 | `Prompts` and external prompt overrides | Prompt loader and bundled resources under `src/main/resources/edu/jhuapl/trinity/prompts/`; external files under `services/`. |
 
-Prompt files relevant to the current path: `knowledgeGraphExtractionPrompt.txt`, `knowledgeGraphIdentityPrompt.txt`, `knowledgeGraphLinkingPrompt.txt`, `knowledgeGraphReviewPrompt.txt`, `knowledgeGraphEnrichmentPrompt.txt`, `knowledgeGraphLocatorContract.txt`, `knowledgeGraphContextContract.txt`, and `knowledgeGraphReviewContract.txt`. The supplemental contracts are combined with existing prompts, not submitted as separate model requests.
+Prompt files relevant to the current path: `knowledgeGraphExtractionPrompt.txt`, `knowledgeGraphIdentityPrompt.txt`, `knowledgeGraphLinkingPrompt.txt`, `knowledgeGraphReviewPrompt.txt`, `knowledgeGraphEnrichmentPrompt.txt`, `knowledgeGraphLateIdentityPrompt.txt`, `knowledgeGraphLocatorContract.txt`, `knowledgeGraphContextContract.txt`, and `knowledgeGraphReviewContract.txt`. The supplemental contracts are combined with existing prompts, not submitted as separate model requests.
 
 ## 15. Current limitations and architectural boundaries
 
 The following are design limitations of the current implemented baseline, not newly introduced changes:
 
 1. The initial alias reconciliation examines a bounded 180-entry inventory; identities discovered later are outside that LLM pass.
-2. Exact normalized name plus kind can conflate homonymous components and leave aliases fragmented. Existing kind reconciliation and final deduplication are not semantic identity resolution.
+2. Exact normalized name plus kind can conflate homonymous components and leave aliases fragmented. Late reconciliation addresses candidate cases, but cannot reconstruct discarded/ambiguous source occurrences or guarantee exhaustive resolution.
 3. Semantic review sees local/linking claims, not the new enrichment claims. The retired-key mechanism prevents exact reintroduction but cannot replace a complete post-enrichment review.
 4. Source grounding is mostly reported attribution, not quote verification. Table/diagram evidence can be misinterpreted by the model; prompt contract and graph validation do not establish factual accuracy.
-5. Linking, review and enrichment are sequential; no later-phase concurrency or checkpoint/resume facility is implemented in this baseline.
+5. Linking, review, enrichment and late identity remain sequential; phase-level resume is implemented in the M3C/M3D source delta. There is no individual-request restart or later-phase concurrency.
 6. Successful run publication is all-or-nothing. Tolerant field binding does not repair incomplete JSON or guarantee future runs finish.
 
-The existing deterministic graph builder is the final construction stage. Potential future improvements include late context-aware identity reconciliation, final semantic review after enrichment, and concurrency in independent later-phase requests. These are not implemented in the pipeline described here. Any review reordering must account for the current enrichment dependency on retired assertion keys.
+The existing deterministic graph builder remains the final construction stage. M3.0/3A has the limited runtime evidence described above; M3C/M3D awaits integrated verification. Final semantic review (3B) is deferred, not implemented. Later-phase concurrency is future Milestone 4 work. Any future review reordering must account for the current enrichment dependency on retired assertion keys.
 
 ## 16. Documentation scope and companion references
 
@@ -402,3 +414,22 @@ This reference describes the semantic extraction implementation with typed Jacks
 
 - [Semantic Pipeline Prompt Mapping](Trinity-Semantic-Pipeline-Prompt-Mapping.md)
 - [Semantic Predicate Design](Trinity-Semantic-Predicate-Design.md)
+
+
+## Existing graph refinement and phase checkpoints (Milestones 3C/3D)
+
+Three input paths share the existing extraction engine, managed chat responder, selected phase switches and deterministic final graph builder:
+
+| Input | Local extraction | Remaining processing |
+|---|---|---|
+| New source | Required | Existing five optional phases in their established order |
+| Exported pre-late V2 source graph + matching source | Skipped | Reconstructed inventory; selected optional phases, late identity only by default |
+| Saved semantic checkpoint | Skipped | Only phases strictly after the saved barrier; all optional phases may be disabled for a deterministic rebuild |
+
+`SemanticGraphRefinement` reconstructs mentions from node evidence and one candidate claim per retained edge evidence record. The original graph must be a supported single-document source-asserted V2 export with the same source document ID, revision, passage/window manifest and original window configuration. It rejects incompatible or already late-reconciled graphs, which should use their exact checkpoints instead. Existing verified alias mappings are recovered only where the retained matched evidence supports the original mapping. It cannot reconstruct the original discarded candidates, occurrence spellings, contributor-stage associations or exact retired-assertion keys. Enabling enrichment on reconstructed graph input can therefore reintroduce an assertion removed by the parent execution. The imported graph is never modified. Reconstructed claims carry `IMPORTED_GRAPH_REFINEMENT` stage markers; inherited evidence retains original IDs and source attribution. Parent graph identity, original evidence associations, node/edge properties and run provenance are retained in lineage; reconstructed results may be larger. This is not exact pipeline replay.
+
+`SemanticExtractionCheckpoint` is a distinct versioned typed JSON format (`TrinitySemanticExtractionCheckpoint`, version 1, canonical V2 catalog). It retains the immutable original source snapshot, literal planned windows, window configuration, ordered typed mention and claim candidates, verified aliases, review audit and retired keys, prior execution segments, and the serialized late identity overlay (when saved after late reconciliation). A graph-refinement checkpoint also retains the parent graph for lineage. A loaded checkpoint restores the saved window planning and disables earlier phases; targets and remaining phase choices can change. It stores validated state at complete phase barriers only, not individual in-flight requests or partially applied phases. Checkpoint resume uses the original candidate records rather than reconstructing them from final nodes/edges. Historical model/settings/request counts are separate from the new execution counters. A post-late checkpoint restores the identity overlay without another model request. Changing the model for an enabled later phase is permitted; historical and current contributors are not all attributed to the current model. Exact checkpoint input does not imply deterministic independent LLM output.
+
+`KnowledgeGraphExtractionPane` provides the **Extraction Input** menu (new source, refine exported graph JSON, resume checkpoint), phase gating and a completed-phase checkpoint selector in Progress & Results. Native file choosers and background tasks perform explicit load/save. The source snapshot is embedded in checkpoint JSON; the file contains source text and must be handled as source data. No automatic files, diagnostic snapshots, checkpoint directories or raw-content logs are created. Completed barriers stay available in memory when a later phase fails/cancels; all-or-nothing graph publication remains. Checkpoints are not an alternative graph-import format. Use Hyperdrive's extraction workspace, not Context Graph drag-and-drop, to resume.
+
+Manual acceptance: run a small local-only source; save the LOCAL checkpoint; reload it and disable all optional phases; verify zero new LLM requests, identical semantic nodes/edges/evidence associations for unchanged model/input, and no extra graph publication on failure. Reload the same checkpoint with only late identity enabled; compare against the zero-request control. Save/reload a late-identity checkpoint and confirm zero-request rebuild preserves contextual IDs and all retained decision evidence. For refinement, select the original source, load a matching pre-late graph, rebuild with all optional phases off first, then enable only late identity. Check parent evidence IDs, lineage, correct current request counts, rejection of a mismatched source, and preservation of the original graph. Checkpoint format/runtime serialization is not yet verified in the integrated build. No unit tests are supplied.

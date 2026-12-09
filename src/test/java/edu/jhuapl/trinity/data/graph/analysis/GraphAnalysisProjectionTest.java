@@ -27,10 +27,13 @@ public class GraphAnalysisProjectionTest {
             GraphAssertionOrigin.USER_CURATED, "taxonomy-b");
         GraphEdge c = typed("mention", "child", "passage", "MENTIONED_IN",
             GraphAssertionOrigin.SOURCE_ASSERTED, null, "ev-c");
-        graph.getEdges().addAll(List.of(a, b, c));
+        // Same family, origin and scope as tax-a, but a different predicate.
+        GraphEdge d = typed("instance", "other", "parent", "INSTANCE_OF",
+            GraphAssertionOrigin.SOURCE_ASSERTED, "taxonomy-a", "ev-d");
+        graph.getEdges().addAll(List.of(a, b, c, d));
 
         GraphViewSpecification spec = GraphViewSpecification.builder()
-            .families(GraphPredicateFamily.TAXONOMY)
+            .families(GraphPredicateFamily.STRUCTURAL)
             .predicateIds("SUBCLASS_OF")
             .origins(GraphAssertionOrigin.SOURCE_ASSERTED)
             .hierarchyScopes("taxonomy-a").build();
@@ -39,15 +42,27 @@ public class GraphAnalysisProjectionTest {
         assertEquals(1, view.links().size());
         assertEquals("tax-a", view.links().get(0).edgeId());
         assertEquals(List.of("ev-a"), view.links().get(0).evidenceIds());
-        assertEquals(GraphPredicateFamily.TAXONOMY, view.links().get(0).family());
+        assertEquals(GraphPredicateFamily.STRUCTURAL, view.links().get(0).family());
+        assertEquals("SUBCLASS_OF", view.links().get(0).predicateId());
+        assertTrue(view.adjacency().get("other").isEmpty());
         assertEquals(0.0, view.adjacency().get("child").getOrDefault("parent2", 0.0).doubleValue());
         assertEquals(1.0, view.adjacency().get("child").get("parent").doubleValue());
-        assertEquals(3, graph.getEdges().size());
+        assertEquals(4, graph.getEdges().size());
         assertTrue(graph.getEdges().contains(b));
-        assertEquals(3, view.sourceEdgeCount());
+        assertTrue(graph.getEdges().contains(d));
+        assertEquals(4, view.sourceEdgeCount());
         assertSame(a, view.selectedOriginalEdges().get(0));
         assertSame(a, view.toSourceEdgeView().getEdges().get(0));
         assertEquals(5, view.toSourceEdgeView().getNodes().size());
+
+        GraphAnalysisProjection structural = GraphAnalysisProjection.build(graph,
+            GraphViewSpecification.builder().families(GraphPredicateFamily.STRUCTURAL)
+                .origins(GraphAssertionOrigin.SOURCE_ASSERTED)
+                .hierarchyScopes("taxonomy-a").build());
+        assertEquals(2, structural.links().size());
+        assertEquals(java.util.Set.of("SUBCLASS_OF", "INSTANCE_OF"),
+            structural.links().stream().map(GraphAnalysisProjection.Link::predicateId)
+                .collect(java.util.stream.Collectors.toSet()));
     }
 
     @Test

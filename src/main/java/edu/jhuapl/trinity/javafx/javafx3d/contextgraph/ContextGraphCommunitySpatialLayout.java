@@ -24,12 +24,18 @@ public final class ContextGraphCommunitySpatialLayout {
     private ContextGraphCommunitySpatialLayout() { }
 
     public record Result(ContextGraphHyperbolicLayout.LayoutResult layout,
-                         ContextGraphSpatialDiagnostics diagnostics) { }
+                         ContextGraphSpatialDiagnostics diagnostics,
+                         ContextGraphContextualPlacement.Result contextualPlacement) {
+        public Result(ContextGraphHyperbolicLayout.LayoutResult layout,
+                      ContextGraphSpatialDiagnostics diagnostics) {
+            this(layout, diagnostics, null);
+        }
+    }
 
     public static Result compute(GraphDirectedCollection graph,
                                  ContextGraphCommunityHierarchy hierarchy,
                                  ContextGraphHyperbolicPackingParams params) {
-        return computeInternal(graph, null, hierarchy, params);
+        return computeInternal(graph, null, hierarchy, params, null);
     }
 
     /** Opt-in: layout links and relationship-aware placement use the selected analysis graph. */
@@ -37,22 +43,38 @@ public final class ContextGraphCommunitySpatialLayout {
                                  ContextGraphCommunityHierarchy hierarchy,
                                  ContextGraphHyperbolicPackingParams params) {
         if (projection == null) throw new IllegalArgumentException("Projection is required");
-        return computeInternal(projection.toSourceEdgeView(), projection, hierarchy, params);
+        return computeInternal(projection.toSourceEdgeView(), projection, hierarchy, params, null);
+    }
+
+    static Result compute(GraphDirectedCollection graph, GraphAnalysisProjection projection,
+            ContextGraphCommunityHierarchy hierarchy, ContextGraphHyperbolicPackingParams params,
+            ContextGraphClassicScaffold classicScaffold) {
+        return computeInternal(projection == null ? graph : projection.toSourceEdgeView(),
+            projection, hierarchy, params, classicScaffold);
     }
 
     private static Result computeInternal(GraphDirectedCollection graph,
                                           GraphAnalysisProjection projection,
                                           ContextGraphCommunityHierarchy hierarchy,
-                                          ContextGraphHyperbolicPackingParams params) {
+                                          ContextGraphHyperbolicPackingParams params,
+                                          ContextGraphClassicScaffold classicScaffold) {
         if (graph == null || hierarchy == null || params == null)
             throw new IllegalArgumentException("Graph, hierarchy, and packing params are required");
+        if (params.placement() == ContextGraphHyperbolicPackingParams.Placement.CONTEXT_AWARE) {
+            GraphDirectedCollection source = projection == null ? graph : projection.sourceGraph();
+            ContextGraphClassicScaffold scaffold = classicScaffold == null
+                ? ContextGraphHyperbolicLayout.buildClassicScaffold(source) : classicScaffold;
+            return computeContextual(scaffold, ContextGraphAffinityModel.build(source), params, () -> false);
+        }
         // Protected 4B-A: even a typed analysis cannot alter Classic Poincare's
         // original graph-backed scaffold when this placement is selected.
         boolean classic = params.placement()
             == ContextGraphHyperbolicPackingParams.Placement.STRUCTURAL_BACKBONE;
+        ContextGraphClassicScaffold effectiveClassic = classic ? (classicScaffold != null
+            ? classicScaffold : ContextGraphHyperbolicLayout.buildClassicScaffold(
+                projection == null ? graph : projection.sourceGraph())) : null;
         ContextGraphHyperbolicLayout.LayoutResult scaffold = classic
-            ? ContextGraphHyperbolicLayout.originalStructuralLayout(
-                projection == null ? graph : projection.sourceGraph())
+            ? ContextGraphHyperbolicLayout.originalStructuralLayout(effectiveClassic, params)
             : ContextGraphHyperbolicLayout.computedLayout(graph, hierarchy);
         ContextGraphPackedPositions packed = classic ? null : pack(graph, hierarchy, params, projection);
         Map<String, double[]> positions = classic ? scaffold.positions() : packed.positions();
@@ -60,12 +82,26 @@ public final class ContextGraphCommunitySpatialLayout {
             new ContextGraphHyperbolicLayout.LayoutResult(positions,
                 scaffold.backboneEdges(), classic ? scaffold.communities() : hierarchy.layoutMembership(),
                 classic ? scaffold.communityCount() : hierarchy.levels().isEmpty() ? 0
-                    : hierarchy.levels().get(hierarchy.selectedLayoutLevel()).count());
-        int packedLayers = classic ? 0 : hierarchy.levels().size() - hierarchy.selectedLayoutLevel() + 1;
+                    : hierarchy.levels().get(hierarchy.selectedLayoutLevel()).count(),
+                classic ? scaffold.radialClampCount() : 0);
+        int packedLayers = classic ? (positions.isEmpty() ? 0 : effectiveClassic.maxDepth() + 1)
+            : hierarchy.levels().size() - hierarchy.selectedLayoutLevel() + 1;
         double factor = budgetFactor(hierarchy, params);
-        return new Result(layout, diagnose(positions, hierarchy.entityIds(), packedLayers, factor,
+        return new Result(layout, diagnose(positions, classic ? List.copyOf(positions.keySet())
+                : hierarchy.entityIds(), packedLayers, factor,
             classic ? Double.NaN : packed.linkAngleBefore(),
-            classic ? Double.NaN : packed.linkAngleAfter()));
+            classic ? Double.NaN : packed.linkAngleAfter(), classic ? scaffold.radialClampCount() : -1));
+    }
+
+    /** Controller path: both evidence and original structural scaffold are cached by graph. */
+    static Result computeContextual(ContextGraphClassicScaffold scaffold, ContextGraphAffinityModel affinity,
+            ContextGraphHyperbolicPackingParams params, java.util.function.BooleanSupplier cancelled) {
+        var contextual = ContextGraphContextualPlacement.compute(scaffold, affinity, params, cancelled);
+        var layout = contextual.layout();
+        var positions = layout.positions();
+        return new Result(layout, diagnose(positions, List.copyOf(positions.keySet()),
+            positions.isEmpty() ? 0 : scaffold.maxDepth() + 1, 1.0,
+            Double.NaN, Double.NaN, layout.radialClampCount()), contextual);
     }
 
     private static double[][] arrangeByMethod(ContextGraphCommunityConnectivity connectivity,
@@ -251,14 +287,16 @@ public final class ContextGraphCommunitySpatialLayout {
     private static ContextGraphSpatialDiagnostics diagnose(Map<String, double[]> positions,
                                                              List<String> sortedIds, int layers,
                                                              double factor, double linkAngleBefore,
-                                                             double linkAngleAfter) {
+                                                             double linkAngleAfter, int radialClampCount) {
         if (positions.isEmpty())
             return new ContextGraphSpatialDiagnostics(0, layers, factor, 0, 0, 0, 0,
-                linkAngleBefore, linkAngleAfter);
+                linkAngleBefore, linkAngleAfter, radialClampCount, List.of(0, 0, 0, 0, 0));
         List<double[]> points = new ArrayList<>(sortedIds.size());
         double maxRadius = 0;
         int nearBoundary = 0;
+        int[] radialBins = new int[5];
         for (String id : sortedIds) {
+            checkCancelled();
             double[] p = positions.get(id);
             if (!ContextGraphHyperbolicMath.insideBall(p))
                 throw new IllegalStateException("Computed point is outside the open Poincare ball: " + id);
@@ -266,6 +304,8 @@ public final class ContextGraphCommunitySpatialLayout {
             double radius = Math.sqrt(ContextGraphHyperbolicMath.dot(p, p));
             maxRadius = Math.max(maxRadius, radius);
             if (radius >= 0.984) nearBoundary++;
+            radialBins[radius < 0.25 ? 0 : radius < 0.50 ? 1 : radius < 0.75 ? 2
+                : radius < 0.90 ? 3 : 4]++;
         }
         // For a stable reference sample, evaluate each sampled entity against ALL
         // other entities, rather than comparing only against other sampled points.
@@ -293,7 +333,8 @@ public final class ContextGraphCommunitySpatialLayout {
         }
         return new ContextGraphSpatialDiagnostics(points.size(), layers, factor,
             maxRadius, nearBoundary, chartSum / sampleCount, hyperSum / sampleCount,
-            linkAngleBefore, linkAngleAfter);
+            linkAngleBefore, linkAngleAfter, radialClampCount,
+            List.of(radialBins[0], radialBins[1], radialBins[2], radialBins[3], radialBins[4]));
     }
 
     private static void checkCancelled() {

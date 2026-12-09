@@ -370,7 +370,7 @@ Every roadmap initiative should preserve these constraints:
 
 ## 13. Track B — Source-grounded semantic graph extraction
 
-The current source-grounded pipeline is implemented through deterministic graph construction and publication, including typed Jackson response handling. Its current full enabled order is local extraction, initial identity reconciliation, document linking, semantic review, hierarchy enrichment, final graph construction and publication. Preparation and planning precede extraction. The implementation has completed runtime validation; this does not establish factual accuracy, exhaustive recall or universal reliability.
+The current source-grounded pipeline is implemented through deterministic graph construction and publication, including typed Jackson response handling. The runtime-verified M2.1/typed-Jackson baseline ends with hierarchy enrichment, deterministic construction and publication. Milestone 3.0 was user-runtime-verified for local-only and local-plus-late configurations; 3A candidate planning, request/response processing, flags and rejection handling executed successfully. Neither controlled example demonstrated an accepted merge or contextual distinction. M3C/M3D source delta prepared; integrated Java 25/JavaFX build, real Jackson serialization round-trip and user runtime verification remain pending. The previously proposed final post-enrichment semantic review (3B) is deferred; the existing optional pre-enrichment semantic review remains unchanged. The new full enabled order inserts late identity reconciliation after enrichment and before construction. Preparation and planning precede extraction. Successful execution is not factual validation.
 
 Read the current technical references before implementation:
 
@@ -390,49 +390,38 @@ Read the current technical references before implementation:
 | 2C | Context-aware review batching | Complete |
 | 2.1 | Source locators, window-only evidence and bounded enrichment syntax recovery | Complete |
 | Supplemental | Direct typed Jackson response binding and tolerant field handling | Complete |
-| 3A | Late context-aware identity reconciliation | Next; design pending approval |
-| 3B | Relocate and extend final semantic review | Proposed |
-| 4 | Later-phase concurrency and performance | Proposed; after semantic quality work |
+| 3.0 | Independent optional extraction phase checkboxes | User-runtime verified for tested configurations |
+| 3A | Late context-aware identity reconciliation | Mechanical runtime execution verified; accepted merges/distinctions not yet demonstrated |
+| 3B | Relocate and extend final semantic review | Deferred; evaluate existing optional review first |
+| 3C | Existing graph refinement from source-matched export | Source delta prepared; integrated build/runtime pending |
+| 3D | Explicit phase checkpoints and selective resume | Source delta prepared; integrated build/runtime pending |
+| 4 | Later-phase concurrency and performance | Proposed; after semantic quality and replay verification |
 
 An additional local JSON retry proposal was not adopted. Do not assume it is present or required. No new graph builder is required for Milestone 3; the existing deterministic final construction phase is retained.
 
-### 13.2 Milestone 3A — Late identity reconciliation
+### 13.2 Milestones 3.0 and 3A — Phase controls and late identity reconciliation
 
-**Problem.** Initial alias reconciliation sees a bounded inventory before document linking and hierarchy enrichment introduce additional entities. Exact name/kind normalization can merge unrelated same-name identities or leave equivalent aliases fragmented. Both degrade topology and hierarchy interpretation.
+**Problem.** Initial alias reconciliation sees a bounded inventory before document linking and hierarchy enrichment introduce additional entities. Exact name/kind normalization can merge unrelated same-name identities or leave equivalent aliases fragmented. The earlier GUI enabled all optional phases together, making comparison difficult.
 
-**Proposed work.** Design bounded candidate generation over the accumulated inventory, using source context, kinds, evidence and neighboring assertions. Separate explicit aliases from contextual homonyms; do not merge an organization and its product solely because they share a name. Preserve source-supported evidence and auditability. Remap relationship endpoints and deduplicate only after decisions are validated. Assess whether intermediate identity/mention structures retain sufficient context to split a conflated identity safely; do not invent unsupported partitions. Existing name/kind graph builder keys must not recombine identities distinguished by the approved design.
+**M3.0 source delta.** The Configure tab independently enables initial identity reconciliation, document linking, semantic review, hierarchy enrichment and late identity reconciliation. Local extraction is required for new source runs; final graph construction remains required. Initial identity and linking retain their existing multiple-window gate; late identity also works with a single window. Defaults enable all optional phases; disable the new late phase to reproduce the previous full pipeline. No extra review phase.
 
-**Design decisions required before implementation.** Confirm stable disambiguated identity representation and compatibility with serialized graphs, review claim IDs, aliases, evidence and the existing builder. Define supported reconciliation actions, typed response DTOs, external prompt contracts, bounded request scope, conflict resolution and failure behavior. Distinguish source-supported alias acceptance from a broader homonym-splitting design that still needs approval. Do not silently expand the scope or change graph contracts.
+**M3A source delta.** `LateSemanticIdentityReconciler` inventories retained mentions and both endpoints, locates literal occurrences, plans bounded same-name/acronym/token/explicit co-mention candidate pairs, and accepts source-anchored `MERGE`, `DISTINGUISH` and advisory `FLAG` proposals through `SourceSemanticLateIdentityResponse`. A deterministic identity overlay feeds the existing builder. Contextually distinguished nodes retain their display name but have distinct IDs and scope metadata. Unassigned occurrences of a split identity remain provisional; contradictory or unlocatable contexts are deferred. Explicit alias merging still requires actual source equivalence; candidate coverage is heuristic. The graph schema and fixed predicates are unchanged.
 
-**Acceptance criteria.** Explicit supported aliases can be resolved without conflating distinct entities; unresolved ambiguity is retained rather than guessed. Stable IDs, endpoint references, evidence, hierarchy scope and audit remain consistent after remapping. Later-phase identities are eligible for bounded review; cancellation/failure does not publish partial output. Verify using generic synthetic examples and authorized local/runtime comparisons without persisting private diagnostics.
+**Acceptance gates.** Build in the real Java 25 project, verify all combinations of optional phases (including local-only), compare a small source with explicit aliases and repeated component names in distinct systems, inspect evidence/ID integrity and ambiguity audit, test cancellation and reimport, then compare a larger source under the same settings. No unit tests or unauthorized diagnostic persistence. Review performance and factual quality before considering the milestone verified.
 
-### 13.3 Milestone 3B — Final semantic review
+### 13.3 Milestone 3B — Final semantic review (deferred)
 
-**Problem.** The current semantic review precedes enrichment, so enrichment claims receive deterministic validation but no subsequent LLM semantic review.
+The existing LLM semantic review remains an independently selectable pre-enrichment phase. Do not move or duplicate it by default. Its additional time and ability to correct or incorrectly remove relationships warrant comparison on the same source with review enabled and disabled; review is not independent factual verification. No implementation of final post-enrichment review was authorized in the 3.0/3A delta. If later reconsidered, explicitly address retired-assertion filtering, complete coverage, resolved endpoint IDs and evidence-preserving corrections.
 
-**Proposed full enabled pipeline:**
+### 13.4 Milestones 3C and 3D — Refinement and repeatable phase experiments
 
-```mermaid
-flowchart TD
-    A[Concurrent local extraction] --> B[Initial identity reconciliation]
-    B --> C[Context-aware document linking]
-    C --> D[Targeted hierarchy enrichment]
-    D --> E[Late identity reconciliation]
-    E --> F[Final semantic review]
-    F --> G[Existing deterministic graph construction]
-```
+The source delta supports reconstruction from a matching pre-late single-document V2 graph export and the original source snapshot, and explicit versioned checkpoints after complete LLM phase barriers. Reconstructed graphs retain original evidence and lineage but cannot restore all lost occurrences or retired keys. Exact checkpoints retain ordered candidates, aliases, review state and optional resolved identity overlay. The Configure tab selects the input and remaining phases; Progress & Results exposes explicit Save Checkpoint. Use local-only saved input to compare late reconciliation against a zero-request control. Save and reload a post-late barrier to verify identity preservation. Test graph refinement against the original source with all optional phases off before enabling late identity. No automatic file output. See the current pipeline developer guide for the format, compatibility limits, and detailed acceptance checks.
 
-Reuse the existing review action contract, context selection and claim batching. Include enrichment-derived relationships and reconciled endpoints; preserve provenance and audit. Retain conservative action validation, `FLAG` as advisory and merge suggestions as non-mutating unless an approved identity mechanism handles them. Every eligible claim should be assigned to review; review coverage is not proof of factual accuracy.
-
-**Unresolved dependency:** enrichment currently uses exact retired-assertion keys from earlier review. Moving review after enrichment removes that earlier input. Decide explicitly whether to retain a targeted earlier review or replace the protection with an approved final-review design; do not merely reorder calls or claim the old protection still works unchanged. Reassess request volume and context budgets without dropping eligible claims silently.
-
-**Acceptance criteria.** Enrichment claims are included in final review, retired/removed assertions cannot reappear through later mutation, corrections and endpoint IDs remain valid, evidence/audit is preserved, and the existing final builder produces a structurally valid complete graph. No new predicate types or replacement graph builder.
-
-### 13.4 Milestone 4 — Extended concurrency
+### 13.5 Milestone 4 — Extended concurrency
 
 After Milestone 3 semantics are established, identify independent linking, review, enrichment and reconciliation batches. Investigate immutable phase snapshots, deterministic merge barriers and conflict policies for dependent batches. Reuse existing request management, Services limits, pacing, timeout, progress and cancellation; no competing executor policy. Measure end-to-end duration, request counts, rejected records and result quality under equivalent inputs. Do not claim speedup solely from increasing in-flight requests or parallelize mutations that depend on earlier results.
 
-### 13.5 Cross-cutting semantic constraints
+### 13.6 Cross-cutting semantic constraints
 
 - Keep exactly the fixed twelve canonical predicates; see the predicate reference for meaning and direction. Source-derived taxonomy/composition and algorithmic communities are not interchangeable.
 - Preserve typed Jackson contracts, strict malformed-JSON handling and per-record semantic validation. Keep prompts in external resources with existing fallback loading; do not hard-code new prompt strings or arbitrary output limits.
@@ -443,6 +432,6 @@ After Milestone 3 semantics are established, identify independent linking, revie
 
 ## 14. Recommended next work by track
 
-**Track B is the current development focus:** establish the Milestone 3A design against the authoritative checkout, obtain approval of identity/graph contracts, implement late reconciliation, then address Milestone 3B review ordering. Validate first on a small reproducible synthetic input, then on a larger authorized input using aggregate diagnostics and evidence/identity checks. Proceed to Milestone 4 only after semantic correctness and regression gates are satisfied.
+**Track B next:** integrate and runtime-validate M3C/M3D. Use a local-only checkpoint for controlled comparisons of 3A and then refine a previously exported large source graph. Do not repeat the expensive full extraction merely to check a new later phase. The accepted merge/split gates for 3A remain open. 3B is deferred. Proceed to Milestone 4 after the integrated M3 baseline is stable. Keep Context Graph visualization milestones on the separate development track.
 
 **Track A retains its prior priorities:** confidence-aware landmark classification followed by topic quality diagnostics, with persistence before substantial experiment comparison or hierarchical topic discovery. This is an independent backlog, not a prerequisite for semantic extraction work. Topic-summary completion budget handling remains a focused defect to verify separately; no resolution is assumed until the current source and runtime confirm it.

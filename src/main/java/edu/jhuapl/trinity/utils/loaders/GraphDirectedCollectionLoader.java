@@ -17,6 +17,7 @@ import java.io.IOException;
  * @author Sean Phillips
  */
 public class GraphDirectedCollectionLoader extends Task {
+    private static final boolean CG_TIMING = false;
     private static final Logger LOG = LoggerFactory.getLogger(GraphDirectedCollectionLoader.class);
     Scene scene;
     File file;
@@ -55,10 +56,12 @@ public class GraphDirectedCollectionLoader extends Task {
         try {
             long parseStart = System.nanoTime();
             GraphDirectedCollectionFile graphFile = new GraphDirectedCollectionFile(file.getAbsolutePath(), true);
-            System.out.printf("[CG-TIMING] file parse completed %.3f ms thread=%s%n", (System.nanoTime()-parseStart)/1e6, Thread.currentThread().getName());
+            if(CG_TIMING)
+                System.out.printf("[CG-TIMING] file parse completed %.3f ms thread=%s%n", (System.nanoTime()-parseStart)/1e6, Thread.currentThread().getName());
             long queuedAt = System.nanoTime();
             Platform.runLater(() -> {
-                System.out.printf("[CG-TIMING] graph event FX queue wait %.3f ms%n", (System.nanoTime()-queuedAt)/1e6);
+                if(CG_TIMING)
+                    System.out.printf("[CG-TIMING] graph event FX queue wait %.3f ms%n", (System.nanoTime()-queuedAt)/1e6);
                 scene.getRoot().fireEvent(
                     new GraphEvent(GraphEvent.NEW_GRAPHDIRECTED_COLLECTION, graphFile.graphDirectedCollection));
             });

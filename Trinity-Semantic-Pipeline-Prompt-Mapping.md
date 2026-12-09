@@ -1,6 +1,6 @@
 # Trinity XAI — Semantic Extraction Prompt-to-Phase Mapping
 
-**Implementation:** Semantic extraction with typed Jackson response deserialization.
+**Implementation:** Semantic extraction with typed Jackson response deserialization; M3.0/3A mechanically runtime exercised; accepted merge/distinction not demonstrated. M3C/M3D source delta prepared, integrated build/runtime pending. 3B deferred.
 
 This companion to the current semantic pipeline developer guide documents which prompt resources are used in each phase, how LLM requests are assembled, and which Java response classes handle the results. It describes the implemented pipeline and its current phase ordering.
 
@@ -14,12 +14,13 @@ This companion to the current semantic pipeline developer guide documents which 
 | Document linking | `knowledgeGraphLinkingPrompt.txt` | One per source window |
 | Semantic review | `knowledgeGraphReviewPrompt.txt` | One per claim batch |
 | Hierarchy enrichment | `knowledgeGraphEnrichmentPrompt.txt` | One per source window |
+| Late identity reconciliation | `knowledgeGraphLateIdentityPrompt.txt` | One per bounded candidate-pair batch |
 | Final graph construction | None | Deterministic Java processing |
 | Graph publication | None | JavaFX event processing |
 
-The current pipeline uses five primary task prompts and three supplemental contract prompts. An additional recovery prompt is available but is not actively invoked by the current pipeline. Supplemental contracts are combined with the primary task prompts; they do not generate separate LLM requests.
+The current pipeline uses six primary task prompts and three supplemental contract prompts. An additional recovery prompt is available but is not actively invoked by the current pipeline. Supplemental contracts are combined with the primary task prompts; they do not generate separate LLM requests.
 
-For `N` source windows with document-wide analysis, semantic review and hierarchy enrichment enabled and `N > 1`, the full planned request count is `3N + 1 + R`, where `R` is the number of semantic review batches determined after linking. Optional phase switches and single-window execution can change this total. Additional enrichment retry attempts are counted separately. Supplemental contracts do not contribute additional requests.
+For `N` source windows with document-wide analysis, semantic review and hierarchy enrichment enabled and `N > 1`, the full planned request count is `3N + 1 + R + A`, where `R` is the optional semantic review batch count after linking and `A` is the optional late identity pair-batch count after enrichment/final normalization. Both estimates are revised independently. Each optional phase has its own checkbox. Optional phase switches and single-window execution can change this total. Additional enrichment retry attempts are counted separately. Supplemental contracts do not contribute additional requests.
 
 ## 2. Supplemental contract mapping
 
@@ -43,17 +44,19 @@ flowchart TD
     D[Document linking]
     R[Semantic review]
     H[Hierarchy enrichment]
+    A[Late identity reconciliation]
     G[Final graph construction]
     P[Graph publication]
-    S --> L --> I --> D --> R --> H --> G --> P
+    S --> L --> I --> D --> R --> H --> A --> G --> P
     LP[Extraction prompt + locator contract] -.-> L
     IP[Identity prompt] -.-> I
     DP[Linking prompt + locator + context contracts] -.-> D
     RP[Review contract + review prompt + locator + context contracts] -.-> R
     HP[Enrichment prompt + locator + context contracts] -.-> H
+    AP[Late identity prompt + candidate pairs] -.-> A
     classDef llm fill:#e8f0fc,stroke:#3b82f6,color:#152744
     classDef deterministic fill:#e8f6ed,stroke:#16a34a,color:#153b25
-    class L,I,D,R,H llm
+    class L,I,D,R,H,A llm
     class S,G,P deterministic
 ```
 
@@ -68,8 +71,9 @@ Solid arrows represent phase order in the full document-wide extraction path. Da
 | Document linking | Linking + Locator + Context | Primary window, relevant entity catalog, existing claims, related context | `SourceSemanticExtractionResponse` |
 | Semantic review | Review contract + Review + Locator + Context | Selected claims, supporting source windows, typed endpoints, neighboring context | `SourceSemanticReviewResponse` |
 | Hierarchy enrichment | Enrichment + Locator + Context | Primary window, accumulated entities, relationships, related context | `SourceSemanticExtractionResponse` |
+| Late identity | Late identity prompt only | Bounded occurrence pairs with observed/canonical names, kinds, marked literal source locations, excerpt, reported quote and relationship hints | `SourceSemanticLateIdentityResponse` |
 
-All three response DTOs are located in `edu.jhuapl.trinity.data.messages.llm`. The typed Jackson mapper tolerates missing or incompatible fields; semantic validation determines which records can be retained. Malformed or incomplete JSON remains a parsing failure.
+All four response DTOs are located in `edu.jhuapl.trinity.data.messages.llm`. The typed Jackson mapper tolerates missing or incompatible fields; semantic validation determines which records can be retained. Malformed or incomplete JSON remains a parsing failure.
 
 ## 4. Detailed prompt responsibilities
 
@@ -186,6 +190,14 @@ In the current phase order, new enrichment assertions do not undergo a subsequen
 
 **Response:** `SourceSemanticExtractionResponse`.
 
+### Phase 5A — Late identity reconciliation
+
+**Primary prompt:** `knowledgeGraphLateIdentityPrompt.txt`. No supplemental discovery contract or separate review prompt.
+
+`$CANDIDATE_PAIRS_JSON` supplies pair IDs and left/right occurrence refs, observed/provisional names, kinds, window and passage IDs, reported quote, source excerpt, literal occurrence offsets within that excerpt and bounded relationship hints. The model may return `MERGE`, `DISTINGUISH` or advisory `FLAG` actions; exact copied `pairId`, `leftRef`, `rightRef`, literal `leftQuote`, `rightQuote`, `leftScope`, `rightScope` and `reason` fields identify and support each proposal. Scopes are mandatory for same-provisional-identity merges/distinctions; a cross-name merge requires explicit source equivalence. Ordinary reported quotes and neighborhood hints are not independent evidence. Distinctions and merges are validated separately from binding; source anchors must cover the supplied occurrence. An empty action list is valid. No graph IDs or new predicates may be returned.
+
+**Response:** `SourceSemanticLateIdentityResponse` (`actions[]`); registered with `SemanticResponseJackson`. The prompt is frozen for the phase and loaded through `Prompts.loadKnowledgeGraphLateIdentityPrompt()` with the normal external-first precedence. Java collects all validated proposals, applies deterministic identity decisions, and passes the overlay to the existing graph builder. No automatic retry or post-enrichment semantic review is added.
+
 ### Phases without LLM prompts
 
 Source preparation, final graph construction and graph publication use deterministic Java processing. The existing final graph builder normalizes identities, consolidates assertions, associates evidence, assigns hierarchy scopes and constructs the graph. Publication occurs through existing JavaFX events after successful completion. No additional LLM request is needed to construct or publish the final graph.
@@ -212,13 +224,14 @@ Local JSON parsing failures do not automatically invoke the recovery prompt or t
 
 ## 6. Prompt file locations and precedence
 
-All nine prompt files may reside in the external `services/` directory:
+All ten prompt files may reside in the external `services/` directory:
 
 ```text
 services/
 ├── knowledgeGraphExtractionPrompt.txt
 ├── knowledgeGraphExtractionRecoveryPrompt.txt
 ├── knowledgeGraphIdentityPrompt.txt
+├── knowledgeGraphLateIdentityPrompt.txt
 ├── knowledgeGraphLinkingPrompt.txt
 ├── knowledgeGraphReviewPrompt.txt
 ├── knowledgeGraphEnrichmentPrompt.txt
@@ -248,6 +261,7 @@ The request assembly methods reside in `SourceSemanticExtractionEngine.java` und
 | Document linking | `linkingPrompt()` |
 | Semantic review | `reviewPrompt()` |
 | Hierarchy enrichment | `enrichmentPrompt()` |
+| Late identity | `LateSemanticIdentityReconciler.plan()`, `accept()`, `resolve()`; phase loop in `extractRun()` |
 | Shared context assembly | `contextSuffix()` |
 | Typed response deserialization | `readResponse()` |
 
@@ -256,3 +270,8 @@ The request assembly methods reside in `SourceSemanticExtractionEngine.java` und
 **Scope and limitations:** The prompt contracts and phase ordering documented here describe the implementation with typed Jackson deserialization. Keep this reference synchronized with the Java request assembly code and bundled prompt resources. External overrides can change the effective prompt text; a prompt change does not alter the programmatically enforced predicate allowlist or semantic validation contract.
 
 Companion references: [Developer Guide](Trinity-Current-Semantic-Pipeline-Developer-Guide.md) and [Semantic Predicate Design](Trinity-Semantic-Predicate-Design.md).
+
+
+### Input modes and selective phase execution (M3C/M3D)
+
+No task prompt, supplemental contract or LLM DTO changes are needed for refinement/checkpoint resume. The existing optional phase selection controls the same prompts and typed response classes. Reconstructed graph input skips local extraction, while an exact checkpoint skips all phases through its saved barrier. A zero-request rebuild uses no prompts. Previously completed requests are not counted as new attempts. Original source windows are restored or source-matched; no new evidence locators are invented. See the current pipeline developer guide for source compatibility and checkpoint format.

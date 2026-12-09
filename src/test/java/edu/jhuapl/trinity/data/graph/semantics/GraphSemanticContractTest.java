@@ -113,13 +113,24 @@ class GraphSemanticContractTest {
     @Test
     void classTaxonomyAndInstanceClassificationRemainDistinct() {
         GraphSemanticCatalog catalog = new GraphSemanticCatalog();
-        assertEquals(GraphPredicateFamily.TAXONOMY,
-            catalog.definition("SUBCLASS_OF").getFamily());
-        assertEquals(GraphPredicateFamily.CLASSIFICATION,
-            catalog.definition("INSTANCE_OF").getFamily());
-        assertFalse(Boolean.TRUE.equals(catalog.definition("INSTANCE_OF").getTransitive()));
+        GraphPredicateDefinition taxonomy = catalog.definition("SUBCLASS_OF");
+        GraphPredicateDefinition classification = catalog.definition("INSTANCE_OF");
+        // V2 families group predicates for analysis and styling, not by hierarchy type.
+        assertEquals(GraphPredicateFamily.STRUCTURAL, taxonomy.getFamily());
+        assertEquals(GraphPredicateFamily.STRUCTURAL, classification.getFamily());
+        assertEquals("SUBCLASS_OF", taxonomy.getPredicateId());
+        assertEquals("INSTANCE_OF", classification.getPredicateId());
+        assertEquals("subclass", taxonomy.getSubjectRole());
+        assertEquals("superclass", taxonomy.getObjectRole());
+        assertEquals("instance", classification.getSubjectRole());
+        assertEquals("class", classification.getObjectRole());
+        assertEquals(Boolean.TRUE, taxonomy.getHierarchy());
+        assertEquals(Boolean.TRUE, classification.getHierarchy());
+        assertEquals(GraphHierarchyOrientation.SUBJECT_IS_CHILD, taxonomy.getHierarchyOrientation());
+        assertEquals(GraphHierarchyOrientation.SUBJECT_IS_CHILD, classification.getHierarchyOrientation());
+        assertFalse(Boolean.TRUE.equals(classification.getTransitive()));
         assertFalse(Boolean.TRUE.equals(catalog.definition("IS_A").getTransitive()));
-        assertTrue(Boolean.TRUE.equals(catalog.definition("SUBCLASS_OF").getTransitive()));
+        assertTrue(Boolean.TRUE.equals(taxonomy.getTransitive()));
         assertThrows(IllegalArgumentException.class, () ->
             catalog.register(catalog.definition("SUBCLASS_OF")));
     }

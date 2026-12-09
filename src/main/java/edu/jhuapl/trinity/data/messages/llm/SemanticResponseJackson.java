@@ -29,6 +29,7 @@ public final class SemanticResponseJackson {
         SourceSemanticExtractionResponse.Entity.class,
         SourceSemanticExtractionResponse.Relation.class,
         SourceSemanticIdentityResponse.Alias.class,
+        SourceSemanticLateIdentityResponse.Action.class,
         SourceSemanticReviewResponse.Action.class);
 
     public static ObjectMapper createMapper() {

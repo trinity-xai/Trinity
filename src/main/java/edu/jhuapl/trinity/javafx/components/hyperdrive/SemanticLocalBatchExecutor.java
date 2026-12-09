@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BooleanSupplier;
 
-/** Adapts the existing asynchronous Services batch manager to detached extraction jobs.
+/** Adapts the existing asynchronous Services batch manager to detached extraction phase jobs.
  * A virtual worker bridges the synchronous responder; the manager remains the only
  * concurrency/throttling scheduler. The coordinator never runs on its scheduler. */
 public final class SemanticLocalBatchExecutor implements SourceSemanticExtractionEngine.LocalExecutor {
@@ -54,7 +54,7 @@ public final class SemanticLocalBatchExecutor implements SourceSemanticExtractio
             (job, batch, request) -> () -> {
                 synchronized (lifecycle) {
                     if (stopped.get() || cancelled.getAsBoolean()) return;
-                    Thread worker = Thread.ofVirtual().name("trinity-semantic-window-" + job.index()).unstarted(() -> {
+                    Thread worker = Thread.ofVirtual().name("trinity-semantic-job-" + job.index()).unstarted(() -> {
                         try {
                             if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted())
                                 throw new CancellationException();
@@ -112,7 +112,8 @@ public final class SemanticLocalBatchExecutor implements SourceSemanticExtractio
     private static String safeFailure(Exception failure) {
         String message = failure.getMessage();
         if (message != null && (message.startsWith("Knowledge extraction stopped at window ")
-                || message.startsWith("Chat extraction request failed: ")))
+                || message.startsWith("Chat extraction request failed: ")
+                || message.startsWith("Semantic batch ")))
             return message;
         return failure.getClass().getSimpleName();
     }
