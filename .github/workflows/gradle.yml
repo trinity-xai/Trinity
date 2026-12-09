@@ -36,7 +36,7 @@ jobs:
           - ubuntu-24.04
           - windows-2025
           - macos-15-intel # Intel OSX
-          - macos-14 # ARM64 OSX
+          - macos-15 # ARM64 OSX
 
     steps:
 
@@ -103,7 +103,7 @@ jobs:
           - ubuntu-24.04
           - windows-2025
           - macos-15-intel # Intel OSX
-          - macos-14 # ARM64 OSX
+          - macos-15 # ARM64 OSX
 
     steps:
 
@@ -169,7 +169,7 @@ jobs:
           - ubuntu-24.04
           - windows-2025
           - macos-15-intel # Intel OSX
-          - macos-14 # ARM64 OSX
+          - macos-15 # ARM64 OSX
 
     steps:
 
