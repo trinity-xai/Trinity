@@ -51,7 +51,6 @@ import java.util.List;
 
 /** Dedicated floating controls for the Context Graph view. */
 public final class ContextGraphControlsPane extends LitPathPane {
-    public static final String CONTROLS_LAYOUT_VERSION = "CG-V3A2-SOURCE-HIERARCHY-2026-12-09";
 
     public ContextGraphControlsPane(Scene scene, Pane parent, ContextGraphController graphController,
                                     ContextGraph3DPane graphPane) {
@@ -790,9 +789,6 @@ public final class ContextGraphControlsPane extends LitPathPane {
         // Selection boxes in all six tabs must not propagate unbounded preferred widths
         // through the LitPathPane, including nested GraphControlsView controls.
         constrainSelectors(tabs);
-        // Identify the actual loaded controls class when diagnosing stale build artifacts.
-        System.out.println("[CG-CONTROLS] " + CONTROLS_LAYOUT_VERSION + " tabs="
-            + String.join(", ", tabs.getTabs().stream().map(Tab::getText).toList()));
         ((BorderPane) contentPane).setCenter(tabs);
     }
 
