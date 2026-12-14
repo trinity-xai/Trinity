@@ -14,6 +14,7 @@ import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphCommunityPara
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphCommunityHierarchy;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphHyperbolicPackingParams;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphRadialDisplay;
+import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphSourceHierarchyCatalog;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphEdgeDisplayMode;
 import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraphEntitySearchResult;
 import javafx.geometry.Insets;
@@ -50,7 +51,7 @@ import java.util.List;
 
 /** Dedicated floating controls for the Context Graph view. */
 public final class ContextGraphControlsPane extends LitPathPane {
-    public static final String CONTROLS_LAYOUT_VERSION = "CG-V1B1-RADIAL-DISPLAY-2026-12-04";
+    public static final String CONTROLS_LAYOUT_VERSION = "CG-V3A2-SOURCE-HIERARCHY-2026-12-09";
 
     public ContextGraphControlsPane(Scene scene, Pane parent, ContextGraphController graphController,
                                     ContextGraph3DPane graphPane) {
@@ -456,6 +457,51 @@ public final class ContextGraphControlsPane extends LitPathPane {
         placementMode.getItems().addAll(ContextGraphHyperbolicPackingParams.Placement.values());
         placementMode.setValue(initialPacking.placement());
         sizeCommunityControl(placementMode);
+        ComboBox<ContextGraphSourceHierarchyCatalog.Scope> sourceScope = new ComboBox<>();
+        sizeCommunityControl(sourceScope);
+        sourceScope.setPromptText("Select source hierarchy");
+        // Keep long source namespace identifiers inspectable without widening the controls.
+        sourceScope.setConverter(new StringConverter<ContextGraphSourceHierarchyCatalog.Scope>() {
+            @Override public String toString(ContextGraphSourceHierarchyCatalog.Scope scope) {
+                if (scope == null) return "";
+                return scope.toString().length() <= 64 ? scope.toString()
+                    : scope.toString().substring(0, 44) + "..." + scope.toString().substring(scope.toString().length()-16);
+            }
+            @Override public ContextGraphSourceHierarchyCatalog.Scope fromString(String value) {
+                throw new UnsupportedOperationException("Select a scope from the list");
+            }
+        });
+        sourceScope.getItems().setAll(graphController.getSourceHierarchyScopes());
+        sourceScope.setValue(initialPacking.sourceScope());
+        var scopeRow = settingRow("Source hierarchy", sourceScope,
+            "Explicit scope from the original source graph; independent of typed community analysis filters. "
+                + "No automatic cross-scope union. No selected scope means no semantic layout.");
+        sourceScope.valueProperty().addListener((obs, old, value) -> {
+            if (value != null) sourceScope.getTooltip().setText(value.toString());
+            else sourceScope.getTooltip().setText("Select an explicit source hierarchy scope from the original source graph.");
+        });
+        if (sourceScope.getValue() != null) sourceScope.getTooltip().setText(sourceScope.getValue().toString());
+        Label scopeNotice = new Label();
+        scopeNotice.setWrapText(true);
+        scopeNotice.setMaxWidth(Double.MAX_VALUE);
+        Runnable refreshSourceScopes = () -> {
+            var available = graphController.getSourceHierarchyScopes();
+            var previous = sourceScope.getValue();
+            if (!sourceScope.getItems().equals(available)) {
+                boolean reset = !sourceScope.getItems().isEmpty() && available.isEmpty();
+                sourceScope.getItems().setAll(available);
+                var applied = graphController.getPackingParams();
+                sourceScope.setValue(previous != null && available.contains(previous) ? previous
+                    : applied.sourceScope() != null && available.contains(applied.sourceScope()) ? applied.sourceScope() : null);
+                if (reset && applied.placement() != ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY
+                    && placementMode.getValue() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY)
+                    placementMode.setValue(applied.placement());
+            }
+            scopeNotice.setText(graphController.getSourceHierarchyAvailability());
+        };
+        refreshSourceScopes.run();
+        scene.addEventHandler(GraphEvent.GRAPH_COMMUNITY_HIERARCHY_CHANGED, e -> refreshSourceScopes.run());
+        scene.addEventHandler(GraphEvent.GRAPH_DATA_CLEARED, e -> refreshSourceScopes.run());
         ComboBox<ContextGraphHyperbolicPackingParams.AngularAllocation> angularAllocation = new ComboBox<>();
         angularAllocation.getItems().addAll(ContextGraphHyperbolicPackingParams.AngularAllocation.values());
         angularAllocation.setValue(initialPacking.allocation());
@@ -474,11 +520,11 @@ public final class ContextGraphControlsPane extends LitPathPane {
             ContextGraphRadialDisplay.INCREMENT);
         VBox classicFields = new VBox(8,
             settingRow("Hyperbolic distance scale", classicDistance,
-                "1.00 = default local geometry (original geometry in Classic). Negative values reverse local displacements; "
-                    + "zero collapses each component to its root. Extreme settings may overlap entities."),
+                "1.00 = default local geometry. Negative values reverse displacement (source mode reflects radial directions); "
+                    + "zero collapses component spacing (source mode collapses depth). Extreme settings may overlap entities."),
             settingRow("Branch angular spread scale", classicAngular,
                 "1.00 = default local geometry (original geometry in Classic). Negative values reflect lateral directions; "
-                    + "zero narrows affected caps to their axes. Aperture magnitude is capped at 180 degrees."),
+                    + "zero narrows affected caps to their axes. In source mode root sectors stay fixed while branch offsets change. Aperture magnitude is capped at 180 degrees."),
             settingRow("Radial distribution", radialDistribution,
                 "Display only, after hyperbolic focus: 1.00 = original; below 1 moves points outward, "
                     + "above 1 moves points inward. Does not change model distances or undo boundary clamping."));
@@ -489,6 +535,9 @@ public final class ContextGraphControlsPane extends LitPathPane {
         Runnable updatePackingFields = () -> {
             boolean structural = placementMode.getValue() != null
                 && placementMode.getValue().usesSignedGeometry();
+            boolean source = placementMode.getValue() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY;
+            showSection(scopeRow, source);
+            showSection(scopeNotice, source);
             showSection(classicFields, structural);
             showSection(alternativeFields, !structural);
         };
@@ -521,7 +570,9 @@ public final class ContextGraphControlsPane extends LitPathPane {
                         angularAllocation.getValue(), angularSpread.getValue(),
                         active.siblingGapDegrees(), active.massInfluence(),
                         active.radialProfile(), active.radialStep(), active.customSteps(),
-                        classicDistance.getValue(), classicAngular.getValue());
+                        classicDistance.getValue(), classicAngular.getValue(),
+                        placementMode.getValue() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY
+                            ? sourceScope.getValue() : null);
                 packingError.setText("");
                 graphController.setPackingParams(updated, structural ? radialDistribution.getValue()
                     : graphController.getRadialDistribution());
@@ -544,7 +595,7 @@ public final class ContextGraphControlsPane extends LitPathPane {
         VBox hyperbolicPanel = new VBox(8,
             settingRow("Placement strategy", placementMode,
                 "Select the hyperbolic placement, then Apply Layout."),
-            hyperbolicLayoutSettings, applyPacking, packingError, contextualStatus);
+            scopeRow, scopeNotice, hyperbolicLayoutSettings, applyPacking, packingError, contextualStatus);
 
         CheckBox communityColors = new CheckBox("Color by community");
         communityColors.setTooltip(new Tooltip("Overrides FactorLabel colors only; label visibility is unchanged."));
@@ -640,6 +691,7 @@ public final class ContextGraphControlsPane extends LitPathPane {
         scene.addEventHandler(GraphEvent.GRAPH_DATA_CLEARED, e -> {
             ContextGraphHyperbolicPackingParams defaults = graphController.getPackingParams();
             placementMode.setValue(defaults.placement());
+            sourceScope.setValue(null);
             angularAllocation.setValue(defaults.allocation());
             angularSpread.getValueFactory().setValue(defaults.angularSpreadDegrees());
             classicDistance.getValueFactory().setValue(defaults.classicDistanceScale());

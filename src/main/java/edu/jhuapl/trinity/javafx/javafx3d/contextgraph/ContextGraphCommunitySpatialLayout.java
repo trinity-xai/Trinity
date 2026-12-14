@@ -25,7 +25,12 @@ public final class ContextGraphCommunitySpatialLayout {
 
     public record Result(ContextGraphHyperbolicLayout.LayoutResult layout,
                          ContextGraphSpatialDiagnostics diagnostics,
-                         ContextGraphContextualPlacement.Result contextualPlacement) {
+                         ContextGraphContextualPlacement.Result contextualPlacement,
+                         ContextGraphSourceHierarchyLayout.Result sourcePlacement) {
+        public Result(ContextGraphHyperbolicLayout.LayoutResult layout,
+                      ContextGraphSpatialDiagnostics diagnostics, ContextGraphContextualPlacement.Result contextualPlacement) {
+            this(layout, diagnostics, contextualPlacement, null);
+        }
         public Result(ContextGraphHyperbolicLayout.LayoutResult layout,
                       ContextGraphSpatialDiagnostics diagnostics) {
             this(layout, diagnostics, null);
@@ -60,6 +65,13 @@ public final class ContextGraphCommunitySpatialLayout {
                                           ContextGraphClassicScaffold classicScaffold) {
         if (graph == null || hierarchy == null || params == null)
             throw new IllegalArgumentException("Graph, hierarchy, and packing params are required");
+        if (params.placement() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY) {
+            GraphDirectedCollection source = projection == null ? graph : projection.sourceGraph();
+            var catalog = ContextGraphSourceHierarchyCatalog.build(source, () -> false);
+            var scaffold = classicScaffold == null ? ContextGraphHyperbolicLayout.buildClassicScaffold(source) : classicScaffold;
+            return computeSource(source, catalog.scaffold(params.sourceScope(), () -> false), scaffold,
+                ContextGraphAffinityModel.build(source), params, () -> false);
+        }
         if (params.placement() == ContextGraphHyperbolicPackingParams.Placement.CONTEXT_AWARE) {
             GraphDirectedCollection source = projection == null ? graph : projection.sourceGraph();
             ContextGraphClassicScaffold scaffold = classicScaffold == null
@@ -102,6 +114,15 @@ public final class ContextGraphCommunitySpatialLayout {
         return new Result(layout, diagnose(positions, List.copyOf(positions.keySet()),
             positions.isEmpty() ? 0 : scaffold.maxDepth() + 1, 1.0,
             Double.NaN, Double.NaN, layout.radialClampCount()), contextual);
+    }
+
+    static Result computeSource(GraphDirectedCollection graph, ContextGraphSourceHierarchyScaffold source,
+            ContextGraphClassicScaffold classic, ContextGraphAffinityModel affinity,
+            ContextGraphHyperbolicPackingParams params, java.util.function.BooleanSupplier cancelled) {
+        var placed = ContextGraphSourceHierarchyLayout.compute(graph, source, classic, affinity, params, cancelled);
+        var layout = placed.layout();
+        return new Result(layout, diagnose(layout.positions(), List.copyOf(layout.positions().keySet()),
+            source.diagnostics().maxDepth()+1, 1.0, Double.NaN, Double.NaN, layout.radialClampCount()), null, placed);
     }
 
     private static double[][] arrangeByMethod(ContextGraphCommunityConnectivity connectivity,

@@ -7,7 +7,17 @@ public record ContextGraphHyperbolicPackingParams(
         Placement placement, AngularAllocation allocation, double angularSpreadDegrees,
         double siblingGapDegrees, double massInfluence, RadialProfile radialProfile,
         double radialStep, List<Double> customSteps,
-        double classicDistanceScale, double classicAngularScale) {
+        double classicDistanceScale, double classicAngularScale,
+        ContextGraphSourceHierarchyCatalog.Scope sourceScope) {
+
+    /** Preserve the signed geometry construction API. */
+    public ContextGraphHyperbolicPackingParams(Placement placement, AngularAllocation allocation,
+            double angularSpreadDegrees, double siblingGapDegrees, double massInfluence,
+            RadialProfile radialProfile, double radialStep, List<Double> customSteps,
+            double classicDistanceScale, double classicAngularScale) {
+        this(placement, allocation, angularSpreadDegrees, siblingGapDegrees, massInfluence,
+            radialProfile, radialStep, customSteps, classicDistanceScale, classicAngularScale, null);
+    }
 
     public static final double CLASSIC_DISTANCE_LIMIT = 10.0;
     public static final double CLASSIC_ANGULAR_LIMIT = 5.0;
@@ -27,11 +37,12 @@ public record ContextGraphHyperbolicPackingParams(
         SPECTRAL("Spectral community embedding"),
         GRAPH_DISTANCE_RADIAL("Graph-distance radial communities"),
         STRUCTURAL_BACKBONE("Classic Poincare (4B-A default)"),
-        CONTEXT_AWARE("Context-Aware Poincare");
+        CONTEXT_AWARE("Context-Aware Poincare"),
+        SOURCE_HIERARCHY("Source-Derived Hierarchical Poincare");
         private final String label;
         Placement(String label) { this.label = label; }
         public boolean usesSignedGeometry() {
-            return this == STRUCTURAL_BACKBONE || this == CONTEXT_AWARE;
+            return this == STRUCTURAL_BACKBONE || this == CONTEXT_AWARE || this == SOURCE_HIERARCHY;
         }
         @Override public String toString() { return label; }
     }
@@ -57,6 +68,9 @@ public record ContextGraphHyperbolicPackingParams(
     public ContextGraphHyperbolicPackingParams {
         if (placement == null || allocation == null || radialProfile == null)
             throw new IllegalArgumentException("Packing modes are required");
+        if (placement == Placement.SOURCE_HIERARCHY && sourceScope == null)
+            throw new IllegalArgumentException("Select an available source hierarchy scope");
+        if (placement != Placement.SOURCE_HIERARCHY) sourceScope = null;
         if (!Double.isFinite(angularSpreadDegrees) || angularSpreadDegrees < 20.0
                 || angularSpreadDegrees > 150.0)
             throw new IllegalArgumentException("Angular spread must be in [20, 150] degrees");
@@ -92,7 +106,7 @@ public record ContextGraphHyperbolicPackingParams(
             ContextGraphHyperbolicPackingParams d = defaults();
             return new ContextGraphHyperbolicPackingParams(placement, d.allocation(),
                 d.angularSpreadDegrees(), d.siblingGapDegrees(), d.massInfluence(),
-                d.radialProfile(), d.radialStep(), d.customSteps(), classicDistanceScale, classicAngularScale);
+                d.radialProfile(), d.radialStep(), d.customSteps(), classicDistanceScale, classicAngularScale, sourceScope);
         }
         return new ContextGraphHyperbolicPackingParams(placement, allocation, angularSpreadDegrees,
             siblingGapDegrees, massInfluence, radialProfile, radialStep, customSteps);

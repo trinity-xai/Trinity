@@ -20,6 +20,9 @@ public class GraphEvent extends Event {
     public static final EventType<GraphEvent> GRAPH_PARAMS_CHANGED = new EventType<>(ANY, "GRAPH_PARAMS_CHANGED");
     public static final EventType<GraphEvent> GRAPH_REBUILD_PARAMS = new EventType<>(ANY, "GRAPH_REBUILD_PARAMS");
     public static final EventType<GraphEvent> GRAPH_RESET_PARAMS = new EventType<>(ANY, "GRAPH_RESET_PARAMS");
+    /** Changes only the Context Graph 3D SubScene fill. */
+    public static final EventType<GraphEvent> CONTEXT_GRAPH_BACKGROUND_COLOR =
+        new EventType<>(ANY, "CONTEXT_GRAPH_BACKGROUND_COLOR");
     // Graph style (runtime + reset)
     public static final EventType<GraphEvent> GRAPH_STYLE_PARAMS_CHANGED = new EventType<>(ANY, "GRAPH_STYLE_PARAMS_CHANGED");
     public static final EventType<GraphEvent> GRAPH_STYLE_RESET_DEFAULTS = new EventType<>(ANY, "GRAPH_STYLE_RESET_DEFAULTS");

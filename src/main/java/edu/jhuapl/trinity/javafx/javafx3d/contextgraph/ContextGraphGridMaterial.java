@@ -17,6 +17,8 @@ final class ContextGraphGridMaterial {
         PhongMaterial material = new PhongMaterial(null, null, null, null, null);
         material.setDiffuseColor(null);
         material.setDiffuseMap(null);
+        // Match the illumination color and avoid the null-specular shader path.
+        material.setSpecularColor(color);
         material.setSelfIlluminationMap(SolidColorTexture.of(color));
         return material;
     }

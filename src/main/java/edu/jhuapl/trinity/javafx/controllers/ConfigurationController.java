@@ -16,6 +16,8 @@ import edu.jhuapl.trinity.javafx.events.CommandTerminalEvent;
 import edu.jhuapl.trinity.javafx.events.EffectEvent;
 import edu.jhuapl.trinity.javafx.events.FeatureVectorEvent;
 import edu.jhuapl.trinity.javafx.events.HyperspaceEvent;
+import edu.jhuapl.trinity.javafx.events.GraphEvent;
+import edu.jhuapl.trinity.javafx.javafx3d.contextgraph.ContextGraph3DPane;
 import edu.jhuapl.trinity.javafx.events.RadialEntityEvent;
 import edu.jhuapl.trinity.javafx.events.ShadowEvent;
 import edu.jhuapl.trinity.utils.Configuration;
@@ -138,6 +140,8 @@ public class ConfigurationController implements Initializable {
 
     @FXML
     private ColorPicker backgroundColorPicker;
+    @FXML
+    private ColorPicker contextGraphBackgroundColorPicker;
     @FXML
     private CheckBox skyboxCheckBox;
     @FXML
@@ -838,6 +842,11 @@ public class ConfigurationController implements Initializable {
             scene.getRoot().fireEvent(new HyperspaceEvent(
                 HyperspaceEvent.HYPERSPACE_BACKGROUND_COLOR,
                 backgroundColorPicker.getValue()));
+        });
+        contextGraphBackgroundColorPicker.setValue(ContextGraph3DPane.DEFAULT_BACKGROUND_COLOR);
+        contextGraphBackgroundColorPicker.valueProperty().addListener((obs, oldColor, color) -> {
+            if (color != null) scene.getRoot().fireEvent(new GraphEvent(
+                GraphEvent.CONTEXT_GRAPH_BACKGROUND_COLOR, color));
         });
         skyboxCheckBox.selectedProperty().addListener(cl -> {
             scene.getRoot().fireEvent(new HyperspaceEvent(
