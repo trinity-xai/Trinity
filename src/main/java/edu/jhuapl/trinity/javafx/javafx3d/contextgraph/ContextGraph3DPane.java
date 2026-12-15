@@ -141,6 +141,8 @@ public class ContextGraph3DPane extends StackPane {
         worker.start();
     }
 
+    public static final Color DEFAULT_BACKGROUND_COLOR = Color.rgb(8, 12, 22);
+
     public ContextGraph3DPane(Scene scene) {
         graphController = new ContextGraphController(scene);
         interactionController = new ContextGraphInteractionController(scene);
@@ -165,7 +167,10 @@ public class ContextGraph3DPane extends StackPane {
             sceneReferences, graphController.getGraphLayer());
         refreshSceneReferences();
         subScene = new SubScene(world, 800, 600, true, SceneAntialiasing.BALANCED);
-        subScene.setFill(Color.rgb(8, 12, 22));
+        subScene.setFill(DEFAULT_BACKGROUND_COLOR);
+        scene.addEventHandler(GraphEvent.CONTEXT_GRAPH_BACKGROUND_COLOR, e -> {
+            if (e.object instanceof Color color) subScene.setFill(color);
+        });
         subScene.setCamera(camera);
         subScene.widthProperty().bind(widthProperty());
         subScene.heightProperty().bind(heightProperty());

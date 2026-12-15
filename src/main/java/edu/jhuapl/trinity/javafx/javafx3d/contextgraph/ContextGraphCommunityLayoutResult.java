@@ -6,4 +6,6 @@ record ContextGraphCommunityLayoutResult(ContextGraphCommunityHierarchy hierarch
                                          ContextGraphSpatialDiagnostics diagnostics,
                                          ContextGraphClassicScaffold classicScaffold,
                                          ContextGraphAffinityModel affinity,
-                                         ContextGraphContextualPlacement.Result contextualPlacement) { }
+                                         ContextGraphContextualPlacement.Result contextualPlacement,
+                                         ContextGraphSourceHierarchyCatalog sourceCatalog,
+                                         ContextGraphSourceHierarchyLayout.Result sourcePlacement) { }

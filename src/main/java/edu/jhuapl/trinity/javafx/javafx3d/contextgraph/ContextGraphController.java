@@ -236,6 +236,21 @@ public final class ContextGraphController {
     // Graph-scoped, immutable and independent of geometry/community settings.
     private ContextGraphAffinityModel contextualAffinity;
     private ContextGraphContextualPlacement.Result appliedContextual;
+    private ContextGraphSourceHierarchyCatalog sourceHierarchyCatalog;
+    private ContextGraphSourceHierarchyLayout.Result appliedSource;
+    private final Map<ContextGraphSourceHierarchyCatalog.Scope, ContextGraphSourceHierarchyScaffold> sourceScaffolds =
+        new LinkedHashMap<>(8, 0.75f, true);
+    public List<ContextGraphSourceHierarchyCatalog.Scope> getSourceHierarchyScopes() {
+        return sourceHierarchyCatalog == null ? List.of() : sourceHierarchyCatalog.scopes();
+    }
+    public String getSourceHierarchyAvailability() {
+        if (sourceHierarchyCatalog == null) return "Source hierarchy analysis pending or no graph loaded.";
+        if (!sourceHierarchyCatalog.unavailableReason().isEmpty())
+            return "Source hierarchy unavailable: " + sourceHierarchyCatalog.unavailableReason();
+        return sourceHierarchyCatalog.scopes().isEmpty() ? "No eligible source hierarchy. Use Classic or Context-Aware."
+            : "Source graph scope; nonmembers have no semantic depth.";
+    }
+    private boolean hasPartialPlacement() { return appliedContextual != null || appliedSource != null; }
     // Keep previously unpositioned meshes hidden until the next display snapshot exists.
     private boolean displayedContextual;
     private ContextGraphHyperbolicPackingParams appliedPacking;
@@ -319,7 +334,7 @@ public final class ContextGraphController {
         }
         String result = getContextNavigationStatus() + "\n" + visible + " derived community connections representing " + represented
             + " original inter-community edges (level " + (aggregation.levelIndex() + 1) + ")."
-            + (appliedContextual != null && projectionMode.isHyperbolic()
+            + (hasPartialPlacement() && projectionMode.isHyperbolic()
                 ? " Unresolved entities remain searchable, but are not spatially positioned."
                 : " All original entities remain visible and selectable.")
             + " Click a summarized connection to reveal its original edges; click again to hide."
@@ -364,7 +379,7 @@ public final class ContextGraphController {
             + (group + 1) + " (" + size + " entities) | anchor: " + anchor
             + (edgesDisplayed ? " | Showing summarized community relationships"
                 : " | Edges are hidden in Graph Style")
-            + (appliedContextual != null && projectionMode.isHyperbolic()
+            + (hasPartialPlacement() && projectionMode.isHyperbolic()
                 ? " (unresolved entities remain searchable)." : " (original nodes remain visible).");
     }
 
@@ -429,7 +444,8 @@ public final class ContextGraphController {
         return communityHierarchy.summary()
             + (spatialDiagnostics == null ? "" : "\n\n" + spatialDiagnostics.summary())
             + spatialComparison + partitionComparison
-            + (appliedContextual == null ? "" : "\n\n" + appliedContextual.summary());
+            + (appliedContextual == null ? "" : "\n\n" + appliedContextual.summary())
+            + (appliedSource == null ? "" : "\n\n" + appliedSource.summary());
     }
 
     /** Recompute geometry using the cached community hierarchy, not the detector. */
@@ -441,6 +457,9 @@ public final class ContextGraphController {
     public void setPackingParams(ContextGraphHyperbolicPackingParams updated, double radialExponent) {
         if (updated == null) return;
         ContextGraphRadialDisplay.validateExponent(radialExponent);
+        if (updated.placement() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY
+                && !getSourceHierarchyScopes().contains(updated.sourceScope()))
+            throw new IllegalArgumentException("No matching source hierarchy scope; select an available scope or another placement");
         boolean geometryChanged = !updated.geometryKey().equals(packingParams.geometryKey());
         boolean radialChanged = radialExponent != radialDistribution;
         boolean retry = communityTask == null && communityStatus.startsWith("Community hierarchy failed");
@@ -468,17 +487,20 @@ public final class ContextGraphController {
 
     /** Missing contextual positions are never substituted with imported coordinates. */
     public boolean isContextuallyUnresolved(String id) {
-        return projectionMode.isHyperbolic() && appliedContextual != null
+        return projectionMode.isHyperbolic() && hasPartialPlacement()
             && id != null && !hyperbolicCoordinates.containsKey(id);
     }
 
     private boolean hasCurrentPosition(String id) {
         if (isContextuallyUnresolved(id)) return false;
-        return !(displayedContextual || (projectionMode.isHyperbolic() && appliedContextual != null))
+        return !(displayedContextual || (projectionMode.isHyperbolic() && hasPartialPlacement()))
             || projectedDisplayPositions.containsKey(id);
     }
 
     public String getContextualPlacementStatus() {
+        if (communityTask != null && packingParams.placement() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY)
+            return "Computing source-derived hierarchy placement...";
+        if (appliedSource != null && projectionMode.isHyperbolic()) return appliedSource.coverage();
         if (communityTask != null && packingParams.placement()
                 == ContextGraphHyperbolicPackingParams.Placement.CONTEXT_AWARE)
             return "Computing contextual placement...";
@@ -489,7 +511,27 @@ public final class ContextGraphController {
 
     /** Search and inspection remain available for entities with no supported position. */
     public String getContextualEntityStatus(String id) {
-        if (!projectionMode.isHyperbolic() || appliedContextual == null || id == null) return "";
+        if (!projectionMode.isHyperbolic() || id == null) return "";
+        if (appliedSource != null) {
+            var source = appliedSource.scaffold();
+            var depth = source.depthOf(id);
+            if (depth.isPresent()) {
+                var group = source.groups().get(source.groupOf(id).getAsInt());
+                return "Source hierarchy depth: " + depth.getAsInt() + "; "
+                    + source.parentAssertions(id).size() + " parent assertion(s)"
+                    + (group.cyclic() ? "; cyclic group (shared depth)" : "")
+                    + (group.parents().size() > 1 ? "; multiple hierarchy parents" : "")
+                    + (appliedSource.layout().positions().containsKey(id) ? "" : "; unresolved global placement (Search or Classic to inspect)");
+            }
+            var context = appliedSource.contextualBasis().get(id);
+            if (context == null) return "No selected hierarchy depth; unresolved context (Search or Classic to inspect)";
+            GraphNode anchor = topology.node(context.target());
+            Object name = anchor == null || anchor.getProperties() == null ? null : anchor.getProperties().get("name");
+            return "No selected hierarchy depth; " + (context.explicit() ? "relationship" : "affinity")
+                + " contextual placement; " + context.targetCount() + " target(s)"
+                + (name == null ? "" : "; placement anchor: " + name);
+        }
+        if (appliedContextual == null) return "";
         var basis = appliedContextual.basis().get(id);
         if (basis == null) return "Unresolved contextual placement (not rendered; use Classic or Euclidean to view)";
         String status;
@@ -1499,8 +1541,11 @@ public final class ContextGraphController {
         final ContextGraphCommunityParams params = communityParams;
         final ContextGraphHyperbolicPackingParams packing = packingParams.geometryKey();
         final boolean signed = packing.placement().usesSignedGeometry();
-        final boolean contextual = packing.placement()
+        final boolean sourceMode = packing.placement() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY;
+        final boolean contextual = sourceMode || packing.placement()
             == ContextGraphHyperbolicPackingParams.Placement.CONTEXT_AWARE;
+        final ContextGraphSourceHierarchyCatalog cachedSourceCatalog = sourceHierarchyCatalog;
+        final ContextGraphSourceHierarchyScaffold cachedSourceScaffold = sourceMode ? sourceScaffolds.get(packing.sourceScope()) : null;
         final ContextGraphClassicScaffold cachedScaffold = signed ? classicScaffold : null;
         final ContextGraphAffinityModel cachedAffinity = contextual ? contextualAffinity : null;
         final GraphViewSpecification selectedAnalysis = analysisSpecification;
@@ -1521,7 +1566,8 @@ public final class ContextGraphController {
                 packing.placement(), packing.classicDistanceScale(), packing.classicAngularScale());
             applyCommunityAnalysis(graph, generation, new ContextGraphCommunityLayoutResult(
                 cachedHierarchy, cachedSignedLayout.layout(), cachedSignedLayout.diagnostics(),
-                cachedScaffold, cachedAffinity, cachedSignedLayout.contextualPlacement()), packing);
+                cachedScaffold, cachedAffinity, cachedSignedLayout.contextualPlacement(),
+                cachedSourceCatalog, cachedSignedLayout.sourcePlacement()), packing);
             return;
         }
         if (!signed && !force && variants != null) {
@@ -1550,6 +1596,16 @@ public final class ContextGraphController {
                 if (signed && scaffold == null)
                     scaffold = ContextGraphHyperbolicLayout.buildClassicScaffold(graph);
                 if (isCancelled()) return null;
+                var catalog = cachedSourceCatalog;
+                if (catalog == null) {
+                    try {
+                        catalog = ContextGraphSourceHierarchyCatalog.build(graph, this::isCancelled);
+                    } catch (IllegalArgumentException invalid) {
+                        if (sourceMode) throw invalid;
+                        LOG.warn("Source hierarchy unavailable: {}", invalid.getMessage());
+                        catalog = ContextGraphSourceHierarchyCatalog.unavailable(invalid.getMessage());
+                    }
+                }
                 long scaffoldDone = System.nanoTime();
                 ContextGraphAffinityModel affinity = cachedAffinity;
                 if (contextual && affinity == null) {
@@ -1565,7 +1621,12 @@ public final class ContextGraphController {
                     LOG.info("Context Graph signed geometry cache hit: {} (distance={}, angle={}); new hierarchy",
                         packing.placement(), packing.classicDistanceScale(), packing.classicAngularScale());
                 } else {
-                    packed = contextual
+                    if (sourceMode) {
+                        var sourceScaffold = cachedSourceScaffold == null
+                            ? catalog.scaffold(packing.sourceScope(), this::isCancelled) : cachedSourceScaffold;
+                        packed = ContextGraphCommunitySpatialLayout.computeSource(graph, sourceScaffold,
+                            scaffold, affinity, packing, this::isCancelled);
+                    } else packed = contextual
                         ? ContextGraphCommunitySpatialLayout.computeContextual(scaffold, affinity, packing, this::isCancelled)
                         : ContextGraphCommunitySpatialLayout.compute(graph, projection, hierarchy, packing, scaffold);
                 }
@@ -1581,7 +1642,7 @@ public final class ContextGraphController {
                     cachedSignedLayout == null ? "computed" : "reused",
                     (layoutDone - affinityDone) / 1_000_000.0);
                 return new ContextGraphCommunityLayoutResult(hierarchy, packed.layout(),
-                    packed.diagnostics(), scaffold, affinity, packed.contextualPlacement());
+                    packed.diagnostics(), scaffold, affinity, packed.contextualPlacement(), catalog, packed.sourcePlacement());
             }
         };
         communityTask = task;
@@ -1594,13 +1655,19 @@ public final class ContextGraphController {
             hierarchyCache.put(params, result.hierarchy());
             if (result.classicScaffold() != null) classicScaffold = result.classicScaffold();
             if (result.affinity() != null) contextualAffinity = result.affinity();
+            sourceHierarchyCatalog = result.sourceCatalog();
+            if (result.sourcePlacement() != null) {
+                var source = result.sourcePlacement().scaffold();
+                sourceScaffolds.put(source.scope(), source);
+                if (sourceScaffolds.size() > 4) sourceScaffolds.remove(sourceScaffolds.keySet().iterator().next());
+            }
             // Cache only successful, current-generation results. Signed geometry
             // can be reused across detector/typed-analysis changes; other layouts
             // still depend on their particular hierarchy.
             if (signed) {
                 signedLayoutCache.put(packing, cachedSignedLayout != null ? cachedSignedLayout
                     : new ContextGraphCommunitySpatialLayout.Result(result.layout(),
-                        result.diagnostics(), result.contextualPlacement()));
+                        result.diagnostics(), result.contextualPlacement(), result.sourcePlacement()));
                 if (signedLayoutCache.size() > MAX_SIGNED_LAYOUT_VARIANTS)
                     signedLayoutCache.remove(signedLayoutCache.keySet().iterator().next());
             } else {
@@ -1647,7 +1714,8 @@ public final class ContextGraphController {
         // Reset coordinate-based focus only after a successful geometry change.
         // Keep entity selection, semantic resolution and relationship visibility.
         if (appliedPacking != null && (!appliedPacking.equals(packing)
-                || (appliedContextual != null && appliedContextual != result.contextualPlacement()))) {
+                || (appliedContextual != null && appliedContextual != result.contextualPlacement())
+                || (appliedSource != null && appliedSource != result.sourcePlacement()))) {
             hyperbolicFocus = new double[]{0.0, 0.0, 0.0};
             contextFocusHistory.clear();
         }
@@ -1677,6 +1745,11 @@ public final class ContextGraphController {
         communityStatus = "Ready";
         hyperbolicCoordinates = layout.positions();
         appliedContextual = result.contextualPlacement();
+        appliedSource = result.sourcePlacement();
+        if (appliedSource != null) {
+            LOG.info("{}", appliedSource.summary());
+            if (projectionMode.isHyperbolic()) report(appliedSource.coverage());
+        }
         if (appliedContextual != null) {
             LOG.info("{}", appliedContextual.summary());
             if (projectionMode.isHyperbolic()) report(appliedContextual.coverage());
@@ -1964,7 +2037,7 @@ public final class ContextGraphController {
             if (isContextuallyUnresolved(node.getEntityID())) return null;
             double[] projected = projectedDisplayPositions.get(node.getEntityID());
             if (projected != null) return projected;
-            if (appliedContextual != null || displayedContextual) return null;
+            if (hasPartialPlacement() || displayedContextual) return null;
         }
         double[] p = sourcePosition(node);
         return new double[]{p[0]*coordinateScale, p[1]*coordinateScale, p[2]*coordinateScale};
@@ -2067,7 +2140,7 @@ public final class ContextGraphController {
         final Map<String, double[]> ordinary = new HashMap<>(layoutPositions);
         final double scale = coordinateScale;
         final boolean signed = mode.isHyperbolic() && usesAppliedSignedGeometry();
-        final boolean contextual = mode.isHyperbolic() && appliedContextual != null;
+        final boolean contextual = mode.isHyperbolic() && hasPartialPlacement();
         final String placementLabel = appliedPacking == null ? "" : appliedPacking.placement().toString();
         final double exponent = signed ? radialDistribution : ContextGraphRadialDisplay.IDENTITY;
         final int modelClamps = spatialDiagnostics == null ? -1 : spatialDiagnostics.radialClampCount();
@@ -2448,6 +2521,15 @@ public final class ContextGraphController {
             selectedEdge = null;
             analysisSpecification = null; // A filter must never leak to a different source graph.
         }
+        // A graph-specific source scope must be selected again after replacement.
+        if (packingParams.placement() == ContextGraphHyperbolicPackingParams.Placement.SOURCE_HIERARCHY) {
+            var old = packingParams;
+            packingParams = new ContextGraphHyperbolicPackingParams(
+                ContextGraphHyperbolicPackingParams.Placement.STRUCTURAL_BACKBONE, old.allocation(),
+                old.angularSpreadDegrees(), old.siblingGapDegrees(), old.massInfluence(), old.radialProfile(),
+                old.radialStep(), old.customSteps(), old.classicDistanceScale(), old.classicAngularScale());
+            report("Source hierarchy selection cleared on graph load; select an available scope again.");
+        }
         ContextGraphProjectionMode restoreMode = projectionMode;
         if (communityTask != null) {
             communityTask.cancel(true);
@@ -2469,6 +2551,9 @@ public final class ContextGraphController {
         signedLayoutCache.clear();
         classicScaffold = null;
         contextualAffinity = null;
+        sourceHierarchyCatalog = null;
+        sourceScaffolds.clear();
+        appliedSource = null;
         appliedContextual = null;
         displayedContextual = false;
         appliedPacking = null;
@@ -2533,6 +2618,9 @@ public final class ContextGraphController {
         signedLayoutCache.clear();
         classicScaffold = null;
         contextualAffinity = null;
+        sourceHierarchyCatalog = null;
+        sourceScaffolds.clear();
+        appliedSource = null;
         appliedContextual = null;
         displayedContextual = false;
         appliedPacking = null;
@@ -2848,6 +2936,8 @@ public final class ContextGraphController {
             PhongMaterial material = new PhongMaterial();
             material.setDiffuseColor(null);
             material.setDiffuseMap(null);
+            // Match the illumination color and avoid the null-specular shader path.
+            material.setSpecularColor(key);
             material.setSelfIlluminationMap(image);
             return material;
         });

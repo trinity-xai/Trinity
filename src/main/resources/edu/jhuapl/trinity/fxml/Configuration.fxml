@@ -529,6 +529,17 @@
                                                 <CheckBox fx:id="skyboxCheckBox" mnemonicParsing="false" text="Enabled"/>
                                             </children>
                                         </HBox>
+                                        <HBox alignment="CENTER_LEFT" spacing="10.0">
+                                            <children>
+                                                <Label prefHeight="17.0" prefWidth="175.0" text="Context Graph Background"/>
+                                                <ColorPicker fx:id="contextGraphBackgroundColorPicker" editable="true"
+                                                             promptText="Sets the background color of the Context Graph 3D scene.">
+                                                    <tooltip>
+                                                        <Tooltip text="Background of the Context Graph 3D view only"/>
+                                                    </tooltip>
+                                                </ColorPicker>
+                                            </children>
+                                        </HBox>
                                         <HBox fx:id="startTimeHBox11" alignment="CENTER_LEFT" layoutX="15.0" layoutY="50.0" spacing="10.0">
                                             <children>
                                                 <Label prefHeight="17.0" prefWidth="175.0" text="Feature Data Visibility"/>
